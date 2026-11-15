@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from bswitch import cli
-from bswitch.keys import compute_fingerprint
 from bswitch.models import Grant, State
 from bswitch.state import load_state, save_state
 
@@ -21,6 +20,7 @@ from .conftest import FakeBacklogClient
 
 MASTER_KEY_ENV = "BSWITCH_MASTER_API_KEY"
 MCP_URL_LINE = "export BSWITCH_MCP_URL=http://localhost:3333/mcp"
+SWITCH_LINES = ["unset BACKLOG_API_KEY", MCP_URL_LINE]
 UNSET_LINE = "unset BACKLOG_API_KEY BACKLOG_SPACE BACKLOG_DOMAIN BACKLOG_PROJECT BSWITCH_MCP_URL"
 
 CONFIG_INI = """\
@@ -49,20 +49,37 @@ def config_path(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _common_env(monkeypatch: pytest.MonkeyPatch, config_path: Path) -> None:
     monkeypatch.setenv("BSWITCH_CONFIG", str(config_path))
-
-
-def test_missing_master_key_exits_with_error(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+    # bswitch は BSWITCH_MASTER_API_KEY を読まない。設定されていない環境で動くことを前提にする。
     monkeypatch.delenv(MASTER_KEY_ENV, raising=False)
-    monkeypatch.setattr(sys, "argv", ["bswitch", "status"])
 
-    with pytest.raises(SystemExit) as excinfo:
-        cli.main()
 
-    assert excinfo.value.code == 1
-    captured = capsys.readouterr()
-    assert MASTER_KEY_ENV in captured.err
+class RecordingAuth:
+    """cli.MasterAuth の代わり。作られたときの引数と、トークンが読まれた回数を記録する。"""
+
+    instances: list[RecordingAuth] = []
+
+    def __init__(self, config: object, *, lock_path: Path, interactive: bool, error: Exception | None = None) -> None:
+        self.lock_path = lock_path
+        self.interactive = interactive
+        self.error = error
+        self.token_reads = 0
+        RecordingAuth.instances.append(self)
+
+    def access_token(self) -> str:
+        self.token_reads += 1
+        if self.error is not None:
+            raise self.error
+        return "token-should-not-leak"
+
+    def renew(self, rejected_token: str) -> str:
+        return self.access_token()
+
+
+@pytest.fixture
+def recording_auth(monkeypatch: pytest.MonkeyPatch) -> type[RecordingAuth]:
+    RecordingAuth.instances = []
+    monkeypatch.setattr(cli, "MasterAuth", RecordingAuth)
+    return RecordingAuth
 
 
 def test_invalid_config_exits_1_with_error_message(
@@ -89,7 +106,6 @@ def test_bswitch_does_not_read_backlog_api_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """switch後の同一シェルでBACKLOG_API_KEYが残っていても、bswitchの動作は変化しない。"""
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
 
     monkeypatch.delenv("BACKLOG_API_KEY", raising=False)
     monkeypatch.setattr(sys, "argv", ["bswitch", "list"])
@@ -106,7 +122,6 @@ def test_bswitch_does_not_read_backlog_api_key(
 
 
 def test_list_shows_profiles(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     monkeypatch.setattr(sys, "argv", ["bswitch", "list"])
 
     cli.main()
@@ -133,7 +148,6 @@ def test_shell_init_does_not_require_master_key(
 
 def test_bare_bswitch_defaults_to_switch(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """引数なしの `bswitch` は `bswitch switch`（対話選択モード）として動作する。"""
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
     monkeypatch.setattr(sys, "argv", ["bswitch"])
@@ -149,7 +163,6 @@ def test_bare_bswitch_defaults_to_switch(monkeypatch: pytest.MonkeyPatch, capsys
 def test_switch_end_to_end_with_fake_client(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
     monkeypatch.setattr(sys, "argv", ["bswitch", "switch", "test-read"])
@@ -159,8 +172,7 @@ def test_switch_end_to_end_with_fake_client(
     captured = capsys.readouterr()
     assert "export BACKLOG_API_KEY" not in captured.out
     assert "unset BACKLOG_API_KEY" in captured.out
-    assert MCP_URL_LINE in captured.out
-    assert "export BACKLOG_PROJECT=MY_PROJECT" in captured.out
+    assert captured.out.splitlines() == SWITCH_LINES
     assert 100 in fake.members.get("MY_PROJECT", set())
 
 
@@ -168,7 +180,6 @@ def test_switch_prints_values_unmasked_with_warning_when_stdout_is_a_tty(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """テストケース16: ターミナルに直接出力するときは、警告を出し、値を伏せずに出力する。"""
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
     monkeypatch.setattr(sys, "argv", ["bswitch", "switch", "test-read"])
@@ -177,9 +188,7 @@ def test_switch_prints_values_unmasked_with_warning_when_stdout_is_a_tty(
     cli.main()
 
     captured = capsys.readouterr()
-    assert MCP_URL_LINE in captured.out
-    assert "export BACKLOG_SPACE=test-space.backlog.com" in captured.out
-    assert "export BACKLOG_PROJECT=MY_PROJECT" in captured.out
+    assert captured.out.splitlines() == SWITCH_LINES
     assert "********" not in captured.out
     assert "シェル統合" in captured.err
 
@@ -188,7 +197,6 @@ def test_switch_does_not_warn_when_stdout_is_not_a_tty(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """シェル関数の eval 経由（stdout が tty 以外）では警告を出さない。"""
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
     monkeypatch.setattr(sys, "argv", ["bswitch", "switch", "test-read"])
@@ -211,7 +219,6 @@ def test_release_end_to_end_with_fake_client(
     )
     save_state(state_path, initial_state)
 
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     fake.members["MY_PROJECT"] = {100}
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
@@ -229,7 +236,6 @@ def test_release_default_without_grants_does_not_call_api(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """付与記録が0件の既定releaseはAPIを呼ばず、unset行のみ出力する。"""
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     fake.members["MY_PROJECT"] = {100}  # 記録なしの残留参加（既定では触らない）
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
@@ -247,7 +253,6 @@ def test_release_all_sweeps_config_projects_even_without_grants(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """release --all はstate.jsonに記録がなくてもconfig全プロジェクトを走査する（回復経路）。"""
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     fake.members["MY_PROJECT"] = {100}
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
@@ -270,7 +275,6 @@ def test_delayed_enforcement_removes_expired_grant_on_enforce_command(
     )
     save_state(state_path, initial_state)
 
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     fake.members["MY_PROJECT"] = {100}
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
@@ -296,7 +300,6 @@ def test_delayed_enforcement_triggers_on_status_command_too(
     )
     save_state(state_path, initial_state)
 
-    monkeypatch.setenv(MASTER_KEY_ENV, "dummy-master-key")
     fake = FakeBacklogClient()
     fake.members["MY_PROJECT"] = {100}
     monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: fake)
@@ -309,7 +312,7 @@ def test_delayed_enforcement_triggers_on_status_command_too(
     assert load_state(state_path).grants == []
 
 
-# --- bswitch check のテスト ---
+# --- bswitch check のテスト (テストケース 23) ---
 
 
 def test_check_no_grants_returns_empty_array(
@@ -324,180 +327,43 @@ def test_check_no_grants_returns_empty_array(
     assert json.loads(captured.err) == []
 
 
-def test_check_read_grant_matching_key_returns_ok(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
+@pytest.mark.parametrize("backlog_api_key", [None, "leftover-key"])
+def test_check_prints_active_grants_without_status(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config_path: Path,
+    backlog_api_key: str | None,
 ) -> None:
-    state_path = config_path.parent / "state.json"
+    """期限内の付与だけを profile / project / permission / expires_at の順で出し、BACKLOG_API_KEY に左右されない。"""
+    future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    past = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
     save_state(
-        state_path,
+        config_path.parent / "state.json",
         State(
             grants=[
-                Grant(
-                    profile="test-read",
-                    project="MY_PROJECT",
-                    user_id=100,
-                    permission="read",
-                    expires_at=None,
-                    key_fingerprint=compute_fingerprint("reader-dummy-key"),
-                )
+                Grant(profile="test-read", project="MY_PROJECT", user_id=100, permission="read", expires_at=future),
+                Grant(profile="old", project="OLD_PROJECT", user_id=100, permission="read", expires_at=past),
+                Grant(profile="test-write", project="OTHER_PROJECT", user_id=200, permission="write", expires_at=None),
             ]
         ),
     )
-    monkeypatch.setenv("BACKLOG_API_KEY", "reader-dummy-key")
+    if backlog_api_key is None:
+        monkeypatch.delenv("BACKLOG_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("BACKLOG_API_KEY", backlog_api_key)
     monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
 
     cli.main()
 
-    result = json.loads(capsys.readouterr().err)
-    assert result == [{"profile": "test-read", "project": "MY_PROJECT", "permission": "read", "status": "OK"}]
-
-
-def test_check_read_grant_mismatched_key_returns_mismatch(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
-) -> None:
-    state_path = config_path.parent / "state.json"
-    save_state(
-        state_path,
-        State(
-            grants=[
-                Grant(
-                    profile="test-read",
-                    project="MY_PROJECT",
-                    user_id=100,
-                    permission="read",
-                    expires_at=None,
-                    key_fingerprint=compute_fingerprint("reader-dummy-key"),
-                )
-            ]
-        ),
-    )
-    monkeypatch.setenv("BACKLOG_API_KEY", "wrong-key")
-    monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
-
-    cli.main()
-
-    result = json.loads(capsys.readouterr().err)
-    assert result == [{"profile": "test-read", "project": "MY_PROJECT", "permission": "read", "status": "MISMATCH"}]
-
-
-def test_check_no_backlog_api_key_returns_not_set(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
-) -> None:
-    state_path = config_path.parent / "state.json"
-    save_state(
-        state_path,
-        State(
-            grants=[Grant(profile="test-read", project="MY_PROJECT", user_id=100, permission="read", expires_at=None)]
-        ),
-    )
-    monkeypatch.delenv("BACKLOG_API_KEY", raising=False)
-    monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
-
-    cli.main()
-
-    result = json.loads(capsys.readouterr().err)
-    assert result == [{"profile": "test-read", "project": "MY_PROJECT", "permission": "read", "status": "NOT_SET"}]
-
-
-def test_check_write_grant_matching_key_returns_ok(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
-) -> None:
-    state_path = config_path.parent / "state.json"
-    save_state(
-        state_path,
-        State(
-            grants=[
-                Grant(
-                    profile="test-write",
-                    project="MY_PROJECT",
-                    user_id=200,
-                    permission="write",
-                    expires_at=None,
-                    key_fingerprint=compute_fingerprint("writer-dummy-key"),
-                )
-            ]
-        ),
-    )
-    monkeypatch.setenv("BACKLOG_API_KEY", "writer-dummy-key")
-    monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
-
-    cli.main()
-
-    result = json.loads(capsys.readouterr().err)
-    assert result == [{"profile": "test-write", "project": "MY_PROJECT", "permission": "write", "status": "OK"}]
-
-
-def test_check_works_without_master_api_key(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv(MASTER_KEY_ENV, raising=False)
-    monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
-
-    cli.main()
-
-    assert json.loads(capsys.readouterr().err) == []
-
-
-def test_check_grant_without_fingerprint_returns_unknown(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
-) -> None:
-    state_path = config_path.parent / "state.json"
-    save_state(
-        state_path,
-        State(
-            grants=[Grant(profile="test-read", project="MY_PROJECT", user_id=100, permission="read", expires_at=None)]
-        ),
-    )
-    monkeypatch.setenv("BACKLOG_API_KEY", "reader-dummy-key")
-    monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
-
-    cli.main()
-
-    result = json.loads(capsys.readouterr().err)
-    assert result == [{"profile": "test-read", "project": "MY_PROJECT", "permission": "read", "status": "UNKNOWN"}]
-
-
-def test_check_includes_project_in_fixed_key_order(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
-) -> None:
-    """付与先プロジェクトを `project` として出力し、キー順が固定であること。
-
-    SessionStart hook（docs/examples/bswitch_session_guard.sh）が付与中プロジェクトを
-    読むため、`project` の存在とキー順は消費側との契約になる。
-    """
-    state_path = config_path.parent / "state.json"
-    save_state(
-        state_path,
-        State(
-            grants=[
-                Grant(
-                    profile="test-read",
-                    project="MY_PROJECT",
-                    user_id=100,
-                    permission="read",
-                    expires_at=None,
-                    key_fingerprint=compute_fingerprint("reader-dummy-key"),
-                ),
-                Grant(
-                    profile="test-write",
-                    project="OTHER_PROJECT",
-                    user_id=200,
-                    permission="write",
-                    expires_at=None,
-                    key_fingerprint=compute_fingerprint("writer-dummy-key"),
-                ),
-            ]
-        ),
-    )
-    monkeypatch.setenv("BACKLOG_API_KEY", "reader-dummy-key")
-    monkeypatch.setattr(sys, "argv", ["bswitch", "check"])
-
-    cli.main()
-
-    result = json.loads(capsys.readouterr().err)
-    assert [r["project"] for r in result] == ["MY_PROJECT", "OTHER_PROJECT"]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    result = json.loads(captured.err)
+    assert result == [
+        {"profile": "test-read", "project": "MY_PROJECT", "permission": "read", "expires_at": future},
+        {"profile": "test-write", "project": "OTHER_PROJECT", "permission": "write", "expires_at": None},
+    ]
     for entry in result:
-        assert list(entry.keys()) == ["profile", "project", "permission", "status"]
+        assert list(entry.keys()) == ["profile", "project", "permission", "expires_at"]
 
 
 # --- bswitch restore のテスト ---
@@ -507,7 +373,7 @@ def test_check_includes_project_in_fixed_key_order(
 def test_restore_exports_without_master_key_or_api_calls(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path, command: str
 ) -> None:
-    """テストケース11 / 12: 期限内の付与があるとき switch と同じ変数を出力する (fingerprint 付きの古い記録でも)。"""
+    """期限内の付与があるとき switch と同じ行を出力する。"""
     state_path = config_path.parent / "state.json"
     save_state(
         state_path,
@@ -519,7 +385,6 @@ def test_restore_exports_without_master_key_or_api_calls(
                     user_id=200,
                     permission="write",
                     expires_at=None,
-                    key_fingerprint=compute_fingerprint("old-writer-key"),
                 )
             ]
         ),
@@ -535,10 +400,7 @@ def test_restore_exports_without_master_key_or_api_calls(
     cli.main()
 
     captured = capsys.readouterr()
-    assert "export BACKLOG_API_KEY" not in captured.out
-    assert "unset BACKLOG_API_KEY" in captured.out
-    assert MCP_URL_LINE in captured.out
-    assert "export BACKLOG_PROJECT=MY_PROJECT" in captured.out
+    assert captured.out.splitlines() == SWITCH_LINES
 
 
 def test_restore_without_grants_exits_1_and_prints_unset_line(
@@ -554,3 +416,165 @@ def test_restore_without_grants_exits_1_and_prints_unset_line(
     captured = capsys.readouterr()
     assert captured.out.splitlines() == [UNSET_LINE]
     assert "bswitch switch" in captured.err
+
+
+# --- マスターの OAuth (テストケース 19〜22) ---
+
+
+def _save_grant(config_path: Path, expires_at: str | None) -> None:
+    save_state(
+        config_path.parent / "state.json",
+        State(
+            grants=[
+                Grant(profile="test-read", project="MY_PROJECT", user_id=100, permission="read", expires_at=expires_at)
+            ]
+        ),
+    )
+
+
+def test_http_error_message_is_fixed_and_has_no_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], recording_auth: type[RecordingAuth]
+) -> None:
+    """テストケース 19: 通信エラーのメッセージにトークンが含まれない。"""
+    import httpx
+
+    class FailingClient(FakeBacklogClient):
+        def get_project_users(self, project: str) -> list[dict[str, object]]:
+            raise httpx.ConnectError("connect failed: Authorization: Bearer token-should-not-leak")
+
+    monkeypatch.setattr(cli, "BacklogClient", lambda *_a, **_kw: FailingClient())
+    monkeypatch.setattr(sys, "argv", ["bswitch", "status"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "Backlogとの通信に失敗しました" in err
+    assert "token-should-not-leak" not in err
+
+
+@pytest.mark.parametrize("master_key", [None, "leftover-master-key"])
+def test_commands_work_the_same_with_or_without_master_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recording_auth: type[RecordingAuth],
+    master_key: str | None,
+) -> None:
+    """テストケース 20: BSWITCH_MASTER_API_KEY の有無で動作と出力は変わらない。"""
+    if master_key is not None:
+        monkeypatch.setenv(MASTER_KEY_ENV, master_key)
+    fake = FakeBacklogClient()
+    clients: list[tuple[object, ...]] = []
+
+    def make_client(*args: object, **_kw: object) -> FakeBacklogClient:
+        clients.append(args)
+        return fake
+
+    monkeypatch.setattr(cli, "BacklogClient", make_client)
+    outputs = []
+    for argv in (["switch", "test-read"], ["status"], ["release"]):
+        monkeypatch.setattr(sys, "argv", ["bswitch", *argv])
+        cli.main()
+        outputs.append(capsys.readouterr())
+
+    assert MCP_URL_LINE in outputs[0].out
+    assert UNSET_LINE in outputs[2].out
+    assert all(o.err.count("BSWITCH_MASTER_API_KEY") == 0 for o in outputs)
+    assert all(args[0] == "test-space.backlog.com" and isinstance(args[1], RecordingAuth) for args in clients)
+    assert all(a.interactive for a in recording_auth.instances)
+    assert recording_auth.instances[0].lock_path.parent == Path(cli.load_config().path).parent
+
+
+def test_enforce_without_expired_grants_does_not_read_token(
+    monkeypatch: pytest.MonkeyPatch, config_path: Path, recording_auth: type[RecordingAuth]
+) -> None:
+    """テストケース 21: 期限切れの付与がなければトークンを読まずに exit 0。"""
+    future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    _save_grant(config_path, future)
+    monkeypatch.setattr(sys, "argv", ["bswitch", "enforce"])
+
+    cli.main()  # SystemExit を送出しない (exit 0)
+
+    assert recording_auth.instances[0].interactive is False
+    assert recording_auth.instances[0].token_reads == 0
+
+
+def test_enforce_with_expired_grant_uses_non_interactive_auth(
+    monkeypatch: pytest.MonkeyPatch, config_path: Path, recording_auth: type[RecordingAuth]
+) -> None:
+    """テストケース 21: 期限切れの付与があれば、保存したトークン (ブラウザを開かない認証) で除名する。"""
+    past = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+    _save_grant(config_path, past)
+    seen: list[str] = []
+
+    def handler(request: object) -> object:
+        import httpx
+
+        assert isinstance(request, httpx.Request)
+        seen.append(request.headers["Authorization"])
+        return httpx.Response(200, json={"id": 100})
+
+    real_client = cli.BacklogClient
+
+    def make_client(space: str, auth: RecordingAuth) -> object:
+        import httpx
+
+        client = real_client(space, auth)
+        client._client = httpx.Client(  # noqa: SLF001 - テスト用の差し替え
+            transport=httpx.MockTransport(handler), base_url=f"https://{space}"
+        )
+        return client
+
+    monkeypatch.setattr(cli, "BacklogClient", make_client)
+    monkeypatch.setattr(sys, "argv", ["bswitch", "enforce"])
+
+    cli.main()
+
+    assert recording_auth.instances[0].interactive is False
+    assert seen == ["Bearer token-should-not-leak"]
+    assert load_state(config_path.parent / "state.json").grants == []
+
+
+def test_auth_error_exits_1_with_message(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path
+) -> None:
+    """マスターの認証の失敗は「エラー: <メッセージ>」で exit 1。"""
+    from bswitch.auth import AuthError
+
+    past = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+    _save_grant(config_path, past)
+
+    def make_auth(config: object, **kwargs: object) -> RecordingAuth:
+        return RecordingAuth(config, error=AuthError("マスターのトークンを更新できません"), **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "MasterAuth", make_auth)
+    monkeypatch.setattr(sys, "argv", ["bswitch", "enforce"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    assert "エラー: マスターのトークンを更新できません" in capsys.readouterr().err
+    assert len(load_state(config_path.parent / "state.json").grants) == 1
+
+
+def test_logout_deletes_saved_tokens_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """テストケース 22: logout はキーチェーンのトークンを消す。なくても exit 0。"""
+    from bswitch import token_store
+    from bswitch.token_store import Tokens
+
+    token_store.save_tokens("test-space.backlog.com", Tokens("a", "r", 1.0))
+    token_store.save_tokens("other-space.backlog.jp", Tokens("a2", "r2", 1.0))
+    monkeypatch.setattr(sys, "argv", ["bswitch", "logout"])
+
+    cli.main()
+    cli.main()
+
+    assert token_store.load_tokens("test-space.backlog.com") is None
+    assert token_store.load_tokens("other-space.backlog.jp") is not None
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "削除しました" in captured.err

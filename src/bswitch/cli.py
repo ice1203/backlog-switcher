@@ -7,37 +7,39 @@
     期限内の付与がない `restore` も、unset行を出力してから exit 1 にする
     （シェル関数は終了コードに関係なく出力を eval する）。
 
+マスターの認証（docs/adr の ADR-010 を置き換える ADR）:
+  - Backlog API を呼ぶときだけ、キーチェーンに保存したマスターの OAuth のトークンを使う（`bswitch.auth.MasterAuth`）。
+  - 定期実行の `enforce` だけはブラウザでの認可に進まず、トークンを更新できなければエラーにする。
+
 環境変数の入出力分離（docs/design.md「環境変数設計」の厳守事項）:
-  - bswitchが読む入力は `BSWITCH_MASTER_API_KEY`（必須）と `BSWITCH_CONFIG`（任意）のみ。
-  - `BSWITCH_MCP_URL` などは出力専用であり、bswitch自身は読まない。`BACKLOG_API_KEY` は unset だけする。
-    例外: `check` サブコマンドは「現在の BACKLOG_API_KEY が付与記録と整合しているか」を
-    確認する目的に限り参照する。
+  - bswitchが読む入力は `BSWITCH_CONFIG`（任意）のみ。
+  - `BSWITCH_MCP_URL` は出力専用であり、bswitch自身は読まない。`BACKLOG_API_KEY` などは unset だけする。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 
 import httpx
 
-from bswitch import shell, switcher, ui
+from bswitch import shell, switcher, token_store, ui
 from bswitch.api import BacklogApiError, BacklogClient
+from bswitch.auth import AuthError, MasterAuth
 from bswitch.config import Config, ConfigError, load_config
-from bswitch.keys import compute_fingerprint
 from bswitch.models import Profile, State
 from bswitch.state import load_state, save_state
 from bswitch.switcher import SwitcherError
 
-#: bswitchが読む唯一の入力用マスターAPIキー環境変数（docs/design.md「環境変数設計」）。
-ENV_MASTER_API_KEY = "BSWITCH_MASTER_API_KEY"
+#: マスターのトークンの更新を排他にするロックファイルの名前（configと同じディレクトリに置く）。
+TOKEN_LOCK_FILENAME = "token.lock"
 
 #: cli層で一律に捕捉し「エラー: <message>」として終了するアプリケーションレベルの例外群。
-#: いずれもAPIキーの値を含まないことをそれぞれのモジュールで確認済み。
+#: いずれもトークン・シークレットの値を含まないことをそれぞれのモジュールで確認済み。
 _APP_ERRORS: tuple[type[Exception], ...] = (
     ConfigError,
+    AuthError,
     BacklogApiError,
     SwitcherError,
     ValueError,
@@ -80,7 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers.add_parser("status", help="各プロファイルの参加状況・有効期限を表示する")
     subparsers.add_parser("list", help="configのプロファイル一覧を表示する")
-    subparsers.add_parser("enforce", help="期限切れの付与だけを解除する（定期実行用）")
+    subparsers.add_parser("enforce", help="期限切れの付与だけを解除する（定期実行用。ブラウザでの認可はしない）")
+    subparsers.add_parser("logout", help="キーチェーンに保存したマスターのトークンを削除する")
 
     subparsers.add_parser(
         "restore",
@@ -90,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser(
         "check",
-        help="現在の BACKLOG_API_KEY が state.json の付与状態と整合しているか確認する（Backlog APIを呼ばない）",
+        help="期限内の付与を JSON で出力する（hook・ステータスライン用。Backlog APIを呼ばない）",
     )
 
     shell_init_parser = subparsers.add_parser("shell-init", help="シェル統合用の関数定義を出力する")
@@ -123,30 +126,16 @@ def _handle_list(config: Config) -> None:
 
 
 def _handle_check(state: State) -> None:
-    if not state.grants:
-        print("[]", file=sys.stderr)
-        return
-    # BACKLOG_API_KEY は bswitch の出力専用だが、check は「現在値が期待キーと一致するか」を
-    # 目的とするため例外的に読む。op readは呼ばず、switch時に保存したfingerprintと比較する。
-    current_key = os.environ.get("BACKLOG_API_KEY")
-    results: list[dict[str, str]] = []
-    for grant in state.grants:
-        if current_key is None:
-            status = "NOT_SET"
-        elif grant.key_fingerprint is None:
-            status = "UNKNOWN"
-        elif compute_fingerprint(current_key) == grant.key_fingerprint:
-            status = "OK"
-        else:
-            status = "MISMATCH"
-        results.append(
-            {
-                "profile": grant.profile,
-                "project": grant.project,
-                "permission": grant.permission,
-                "status": status,
-            }
-        )
+    """期限内の付与を JSON で stderr に出す（hook・ステータスラインが読む。キーの順は消費側との契約）。"""
+    results = [
+        {
+            "profile": grant.profile,
+            "project": grant.project,
+            "permission": grant.permission,
+            "expires_at": grant.expires_at,
+        }
+        for grant in switcher.active_grants(state)
+    ]
     print(json.dumps(results, ensure_ascii=False), file=sys.stderr)
 
 
@@ -179,7 +168,7 @@ def _handle_restore(config: Config) -> None:
         print(f"エラー: {switcher.NO_ACTIVE_GRANT_MESSAGE}", file=sys.stderr)
         _print_export_lines(shell.make_unset_lines())
         sys.exit(1)
-    _print_export_lines(switcher.restore(config.default, grants))
+    _print_export_lines(switcher.restore(config.default))
 
 
 def _handle_switch(args: argparse.Namespace, config: Config, client: BacklogClient, state: State) -> None:
@@ -261,15 +250,21 @@ def main() -> None:
         _handle_restore(config)
         return
 
-    master_key = os.environ.get(ENV_MASTER_API_KEY)
-    if not master_key:
-        print(f"{ENV_MASTER_API_KEY} 環境変数を設定してください", file=sys.stderr)
-        sys.exit(1)
+    if args.command == "logout":
+        token_store.delete_tokens(config.default.space)
+        print(f"{config.default.space} のマスターのトークンをキーチェーンから削除しました", file=sys.stderr)
+        return
 
     state = load_state(config.state_path)
+    # トークンは API を呼ぶときに初めて読む（期限切れの付与がない enforce などはトークンに触れない）。
+    auth = MasterAuth(
+        config.default,
+        lock_path=config.path.parent / TOKEN_LOCK_FILENAME,
+        interactive=args.command != "enforce",
+    )
 
     try:
-        with BacklogClient(config.default.space, master_key) as client:
+        with BacklogClient(config.default.space, auth) as client:
             all_profiles = list(config.profiles.values())
 
             # 遅延強制: list/shell-init以外の全サブコマンド冒頭で期限切れGrantを解除する。
@@ -296,7 +291,7 @@ def main() -> None:
         print(f"エラー: {exc}", file=sys.stderr)
         sys.exit(1)
     except httpx.HTTPError:
-        # httpxの例外メッセージ・URLにはAPIキー（apiKeyクエリパラメータ）が含まれ得るため、
+        # httpxの例外メッセージに通信の内容が含まれ得るため、
         # str(exc) を一切表示せず固定の安全なメッセージのみを出す。
         print("エラー: Backlogとの通信に失敗しました（ネットワーク接続を確認してください）", file=sys.stderr)
         sys.exit(1)

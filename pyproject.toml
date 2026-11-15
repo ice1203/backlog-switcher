@@ -1,12 +1,13 @@
 [project]
 name = "bswitch"
-version = "0.1.0"
+version = "1.0.0"
 description = "Backlog権限スイッチャーCLI: 仮想ユーザーをプロジェクトに最小権限で参加させる"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "httpx>=0.27",
     "InquirerPy>=0.3.4",
+    "keyring>=25.7.0",
 ]
 
 [project.scripts]
@@ -19,6 +20,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bswitch"]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple/"
+default = true
 
 [dependency-groups]
 dev = [

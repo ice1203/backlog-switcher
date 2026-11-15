@@ -37,7 +37,7 @@ _PERMISSION_RANK: dict[str, int] = {"read": 0, "write": 1, "admin": 2}
 
 
 class SwitcherError(Exception):
-    """switcher内のロジックエラー（バリデーション失敗・ユーザー解決失敗等）。APIキーは含めない。"""
+    """switcher内のロジックエラー（バリデーション失敗・ユーザー解決失敗等）。認証情報は含めない。"""
 
 
 def parse_duration(value: str) -> int:
@@ -215,7 +215,7 @@ def switch(
         all_profiles: config定義済みの全プロファイル（config定義外プロジェクトの操作除外に使用）。
         config: `[default]` セクション（space・仮想ユーザー・mcp_url）。
         duration: `--duration` の値（未指定なら None）。
-        client: マスターユーザーのAPIキーで初期化された BacklogClient。
+        client: マスターユーザーのトークンで呼び出す BacklogClient。
         state: 現在の状態（このオブジェクトを直接変更する）。
         save: stateを永続化するコールバック。除名・参加のAPI操作が成功するたびに呼ばれる
             （Noneなら途中保存しない。最終保存は呼び出し側の責務）。
@@ -344,34 +344,18 @@ def switch(
 
     # 7. stdout出力行の生成
     overall = max(effective_permissions, key=lambda p: _PERMISSION_RANK[p])
-
-    project_for_output: str | None
-    if len(profiles) == 1:
-        project_for_output = profiles[0].project
-    else:
-        project_for_output = None
-        print("複数プロジェクトのため BACKLOG_PROJECT は未設定です", file=sys.stderr)
-
-    lines = make_export_lines(config.space, project_for_output, config.mcp_url)
-    return lines, overall
+    return make_export_lines(config.mcp_url), overall
 
 
-def restore(config: DefaultConfig, grants: list[Grant]) -> list[str]:
-    """期限内の付与（`active_grants` の結果、1件以上）に合わせたexport行だけを生成する（`bswitch restore`）。
+def restore(config: DefaultConfig) -> list[str]:
+    """期限内の付与があるシェルに、switch と同じexport行を生成する（`bswitch restore`）。
 
+    期限内の付与があるかの判定は呼び出し側（cli）が `active_grants` で行う。
     ユーザーが明示的に実行したときだけ呼ばれる（shell-init等から自動では呼ばない）。
     Backlog APIは一切呼ばず、参加・除名・期限延長も行わない（stateも変更しない）。
     期限切れの付与の解除はAPIが必要なため、switch/enforce側に任せる。
     """
-    projects = list(dict.fromkeys(g.project for g in grants))
-    project_for_output: str | None
-    if len(projects) == 1:
-        project_for_output = projects[0]
-    else:
-        project_for_output = None
-        print("複数プロジェクトのため BACKLOG_PROJECT は未設定です", file=sys.stderr)
-
-    return make_export_lines(config.space, project_for_output, config.mcp_url)
+    return make_export_lines(config.mcp_url)
 
 
 def release(

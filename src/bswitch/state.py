@@ -3,7 +3,8 @@
 パスはconfigファイルと同じディレクトリの `state.json`
 （呼び出し側が `Config.state_path` を渡す想定）。
 
-APIキーは絶対に記録しない。State/Grantモデル（models.py）にAPIキーを保持するフィールドは存在しない。
+認証情報（トークン・API キー）は絶対に記録しない。
+State/Grantモデル（models.py）に認証情報を保持するフィールドは存在しない。
 """
 
 from __future__ import annotations
