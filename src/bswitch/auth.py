@@ -245,6 +245,10 @@ class MasterAuth:
         return self._credentials
 
     def _redirect_uri(self) -> str:
+        # RFC 8252 8.3 は IP リテラル (127.0.0.1) を推奨するが、開発アプリに登録して実機で確かめたのは
+        # localhost のため localhost を使う。待ち受けは 127.0.0.1 だけ
+        # (ブラウザは ::1 に失敗しても 127.0.0.1 に切り替える)。
+        # 認可コードを横取りされても、交換にはクライアントシークレットが要る。
         return f"http://localhost:{self._config.oauth_callback_port}/callback"
 
     def _request_token(self, form: dict[str, str], previous_refresh_token: str | None) -> Tokens:
