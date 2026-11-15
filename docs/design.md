@@ -2,7 +2,7 @@
 
 ## 目的
 
-AI（Claude Code等）にBacklogを操作させる際、常時強い権限のAPIキーを渡すのは危険。
+AI（Claude Code等）にBacklogを操作させる際、常時強い権限のユーザーで操作させるのは危険。
 Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必要な権限だけで・必要なときだけ」AI用仮想ユーザーを参加させるCLIを作り、AIの操作を最小権限に絞る。
 
 ## 権限モデルの前提
@@ -16,7 +16,21 @@ Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必
 | reader | 一般ユーザー | 課題の閲覧のみ | `permission = read` |
 | writer | 一般ユーザー | 制限なし | `permission = write` / `admin` |
 
-- AI側は仮想ユーザーのAPIキーを常時保持してよい。キー自体の能力が「参加状況」で絞られるため安全
+- AI は Backlog MCP サーバーの OAuth で仮想ユーザーとして認可したトークンで操作する。トークンにスコープはないが、仮想ユーザーの能力が「参加状況」で絞られるため安全
+- Backlog のプロジェクトへの参加には期限を設定できない（Add Project User の API は `userId` だけを受け取る）。期限切れの付与は bswitch が外す
+
+## 認証
+
+| 対象 | 方式 | トークンの保持 |
+|---|---|---|
+| マスターユーザー（参加・除名） | bswitch が OAuth 2.0 の認可コードグラントで認可する | アクセストークンとリフレッシュトークンを OS のキーチェーンに保存し、bswitch が更新する |
+| 仮想ユーザー（AI の操作） | Backlog MCP サーバーの OAuth モード（ADR-008 / ADR-009） | MCP サーバーが保持・更新する。bswitch は扱わない |
+
+- bswitch はコマンドの実行中だけ `127.0.0.1:<oauth_callback_port>` でコールバックサーバーを立て、認可コードを受け取る
+- 認可 URL とトークンエンドポイントへの POST は RFC 6749 4.1 / 6 に沿って組み立て、`state` は `secrets.token_urlsafe(32)` で作る
+- 開発アプリのクライアント ID / シークレットは config に 1Password の参照（`op://`）で書き、認可・更新のときだけ `op read` で読む
+- トークンの読み込み〜更新〜保存は、config と同じディレクトリの `token.lock` で排他にする
+- 定期実行の `enforce` はブラウザでの認可をせず、トークンを更新できなければエラーにする
 
 ## 権限レベル
 
@@ -32,9 +46,9 @@ Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必
 
 ### in-scope
 
-- Python製CLI `bswitch`（サブコマンド: `switch` / `release` / `status` / `list` / `enforce` / `check` / `shell-init`）
-- TTL（自動解除）: 状態ファイル（`state.json`）に付与中のプロファイル・ユーザーID・期限を記録。APIキーは記録しない
-- 遅延強制: どのサブコマンドも実行冒頭で期限切れの付与があれば自動解除
+- Python製CLI `bswitch`（サブコマンド: `switch` / `release` / `status` / `list` / `enforce` / `restore` / `check` / `logout` / `shell-init`）と、認可画面を振り分ける `bswitch-open-browser`
+- TTL（自動解除）: 状態ファイル（`state.json`）に付与中のプロファイル・ユーザーID・期限を記録。認証情報は記録しない
+- 遅延強制: `switch` / `release` / `status` / `enforce` は実行冒頭で期限切れの付与があれば自動解除
 - 環境変数エクスポート（Granted風シェル統合）
 - 設定ファイル `~/.config/backlog-switcher/config`（INI形式）
 - モックによる単体テスト一式
@@ -46,7 +60,7 @@ Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必
 - launchdタイマーの自動インストール（READMEに手動手順を書くのみ）
 - 仮想ユーザーの作成・制限設定の自動化
 - 複数スペースの同時管理
-- AI側ツール（MCPサーバー等）の設定変更
+- リモートの MCP サーバーでの動作確認（`mcp_url` で接続先を変えられるところまで）
 
 ## 環境変数設計
 
@@ -54,17 +68,10 @@ Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必
 
 | 変数名 | 入力/出力 | 用途 |
 |---|---|---|
-| `BSWITCH_MASTER_API_KEY` | 入力（必須） | マスターユーザーのキー。bswitchの全API呼び出しに使う |
-| `BACKLOG_API_KEY` | 出力専用 | switchが仮想ユーザーのキーを書き込む。bswitch自身は読まない（例外: `check` は整合確認のため読む） |
-| `BACKLOG_WRITER_API_KEY` | 入力（任意） | 設定済みなら `op read` を呼ばずこちらを使う（テスト・非1Password環境用） |
-| `BACKLOG_READER_API_KEY` | 入力（任意） | 同上 |
-| `BACKLOG_SPACE` | 出力専用 | switch成功後にセット（例: `https://your-space.backlog.jp`） |
-| `BACKLOG_DOMAIN` | 出力専用 | switch成功後にセット（例: `your-space.backlog.jp`） |
-| `BACKLOG_PROJECT` | 出力専用 | switch成功後にセット。--multiで複数選択時はunset |
 | `BSWITCH_CONFIG` | 入力（任意） | configファイルパスの上書き |
+| `BSWITCH_MCP_URL` | 出力専用 | switch / restore 成功後に config の `mcp_url` をセット。Claude Code の MCP サーバーの登録で参照する。bswitch自身は読まない |
+| `BACKLOG_API_KEY` / `BACKLOG_SPACE` / `BACKLOG_DOMAIN` / `BACKLOG_PROJECT` | unset のみ | API キー方式の版 (v0.1.0) が設定した値をシェルに残さないため、switch / restore は `BACKLOG_API_KEY` を、release と付与がないときの restore は4つすべてを unset する |
 | `BSWITCH_E2E` | 入力（任意） | `1` のときのみE2Eテストを実行 |
-
-`BSWITCH_MASTER_API_KEY` 未設定なら分かりやすいエラーで即終了。
 
 ## シェル統合の仕組み
 
@@ -77,80 +84,50 @@ Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必
 ## bswitch check の仕様
 
 `bswitch status` は Backlog API を複数回呼ぶため頻繁実行に向かない。
-`check` は **Backlog API を一切呼ばず**、`state.json` の付与状態と現在の `BACKLOG_API_KEY` が整合しているかだけを確認する軽量コマンド。
-ステータスラインや外部スクリプトからの定期実行を想定している。
+`check` は **Backlog API を一切呼ばず**、`state.json` の期限内の付与を JSON で出力する軽量コマンド。
+SessionStart hook とステータスラインからの実行を想定している。
 
-### 動作
-
-1. `load_config()` / `load_state()` で設定と状態を読む
-2. grants が空なら `[]` を stdout に出力して exit 0
-3. 各 grant の permission で `resolve_api_key()` を呼び、`BACKLOG_API_KEY` と比較する
-4. 結果を JSON 配列で stdout に出力して exit 0
-
-`resolve_api_key()` が失敗した場合（1Password 認証切れ等）は stderr にエラーを出力して exit 1（stdout は空）。
-
-### stdout 出力形式
-
-```json
-[{"profile": "my-profile", "permission": "read", "status": "OK"}]
-```
-
-grants がない場合: `[]`
-
-### status の意味
-
-| status | 意味 |
-|---|---|
-| `OK` | `BACKLOG_API_KEY` が期待するキーと一致している |
-| `MISMATCH` | `BACKLOG_API_KEY` は設定されているが期待するキーと異なる（別プロファイルに切り替えた後など） |
-| `NOT_SET` | `BACKLOG_API_KEY` が未設定 |
-
-`MISMATCH` は「grant は記録されているのに環境変数のキーが違う」状態。シェルの再起動や `bswitch release` 後に `BACKLOG_API_KEY` が残存した場合などに起こりうる。
-
-### `BSWITCH_MASTER_API_KEY` は不要
-
-`check` は Backlog API を呼ばないため `BSWITCH_MASTER_API_KEY` なしで動作する。
-`list` / `shell-init` / `restore` も同様に master_key 不要（バイパス位置が同じ）。
+- 出力先は stderr（stdout はシェル関数の eval 対象のため空にする）
+- 形式: `[{"profile": "...", "project": "...", "permission": "read", "expires_at": "<ISO8601> または null"}]`。キーの順は消費側との契約
+- 期限内の付与がない場合: `[]`
+- マスターのトークンを使わない
 
 ## bswitch restore の仕様
 
-state.json に記録された付与中の権限に合わせた環境変数だけを、**Backlog API を呼ばずに**現在のシェルへセットするコマンド。短縮形 `r` を持つ。
-明示的に実行したときだけ動作し、shell-init 等から自動で呼び出さない（意図しないプロジェクトのキーが知らないうちにセットされることを防ぐため）。
+state.json に記録された期限内の付与がある場合に、`switch` と同じ export 行を、**Backlog API を呼ばずに**現在のシェルへ出力するコマンド。短縮形 `r` を持つ。
+明示的に実行したときだけ動作し、shell-init 等から自動で呼び出さない。
 
-1. `load_config()` / `load_state()` で設定と状態を読む（`BSWITCH_MASTER_API_KEY` 不要。遅延強制も行わない）
-2. 期限内の grant のみを対象にする。0件ならエラー終了（exit 1・stdout は空）
-3. 対象 grant の最上位 permission で `resolve_api_key()` を呼ぶ
-4. 解決したキーの fingerprint が grant の `key_fingerprint` と一致しなければエラー終了する（未記録の grant は照合対象外）
-5. `make_export_lines()` で export 行を stdout に出力する。対象プロジェクトが複数なら `BACKLOG_PROJECT` は unset
+1. `load_config()` / `load_state()` で設定と状態を読む（マスターのトークンは使わない。遅延強制も行わない）
+2. 期限内の grant が0件なら、unset 行を stdout に出してから exit 1（期限切れの `BSWITCH_MCP_URL` をシェルに残さないため）
+3. 1件以上なら `make_export_lines()` で export 行を stdout に出力する
 
 state.json は変更しない（期限延長・記録の削除はしない）。
 
 ## --multi の仕様
 
-- **read系とwrite/admin系の混在選択は不可**: `BACKLOG_API_KEY` が1つに定まらないため。混在を検出したらエラーを表示し、何も付与せず終了（部分適用しない）
-- write と admin の混在は可（どちらも writer のキー）
-- 複数プロファイル選択時は `BACKLOG_PROJECT` をunset（空文字も不可）。1件選択時は通常どおりセット
+- **read系とwrite/admin系の混在選択は不可**: MCP サーバーで認可する仮想ユーザーが1人に定まらないため。混在を検出したらエラーを表示し、何も付与せず終了（部分適用しない）
+- write と admin の混在は可（どちらも writer）
 
 ## 技術制約
 
 - Python 3.13+、uv管理（`pyproject.toml`）
-- 依存は最小限: httpx（HTTP）、InquirerPy（対話UI）、configparser（INI・標準ライブラリ）
-- 外部コマンド依存は1Password CLI（`op`）のみ許可
+- 依存は最小限: httpx（HTTP）、InquirerPy（対話UI）、keyring（キーチェーン）、configparser（INI・標準ライブラリ）
+- 外部コマンド依存は1Password CLI（`op`）と、ブラウザを開く macOS の `open` のみ許可
 - 型ヒント必須、ruffでlint/format
 
 ## 禁止事項
 
-- APIキーをファイル・ログ・エラーメッセージ・テストコードに書き出さない
+- トークン・クライアントシークレットをファイル・ログ・エラーメッセージ・テストコードに書き出さない（トークンの保存先はキーチェーンのみ）
 - config定義外のプロジェクトに対する参加/除名操作をしない
 - マスターユーザー自身のプロジェクト参加状態を変更しない
-- 本ツールが呼ぶBacklog APIは「プロジェクトユーザー追加/削除/一覧・プロジェクト管理者追加/削除/一覧・参照系」のみ
-- 単体テスト（pytestデフォルト実行）から実APIを呼ばない
-- E2Eが操作してよいのは環境変数 `BSWITCH_E2E_SPACE` で指定したスペースの `MY_PROJECT` プロジェクトのみ
+- 本ツールが呼ぶBacklog APIは「プロジェクトユーザー追加/削除/一覧・プロジェクト管理者追加/削除/一覧・ユーザー一覧・OAuth のトークンエンドポイント」のみ
+- 単体テスト（pytestデフォルト実行）から実API・実キーチェーン・ソケットを使わない
+- E2Eが操作してよいのは環境変数 `BSWITCH_E2E_SPACE` で指定したスペースの、環境変数 `BSWITCH_E2E_PROJECT` で指定したプロジェクトのみ
 - E2E対象以外のスペースへは一切アクセスしない
 
 ## 判断指針
 
 - 優先順位: **安全（誤って権限を広げない）> シンプルさ > 機能の豊富さ > 利便性**
 - 既存のAWSプロファイル/Grantedの慣習に寄せる
-- API呼び出しの失敗は「何をしようとして・どのプロジェクトで・何が返ったか」が分かるメッセージにする（キーは伏せる）
+- API呼び出しの失敗は「何をしようとして・どのプロジェクトで・何が返ったか」が分かるメッセージにする（トークンは伏せる）
 - API呼び出しは安全に再実行可能にする（既に参加済みユーザーの追加、未参加ユーザーの除名で異常終了しない）

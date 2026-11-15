@@ -2,8 +2,8 @@
 name: bswitch-setup
 description: |
   backlog-switcher (bswitch) の初回セットアップ・config更新を対話的に行う。
-  インストール、BSWITCH_MASTER_API_KEY 確認、Backlog API でユーザー/プロジェクト一覧取得、
-  config 生成・更新、シェル統合まで一気通貫でガイドする。
+  インストール、Chrome プロファイルと開発アプリ (MCP サーバー用・bswitch 用) の準備、config 生成・更新、
+  シェル統合、マスターユーザーの認可、MCP サーバーと Claude Code の設定まで一気通貫でガイドする。
   「bswitchをセットアップしたい」「bswitchのconfigを更新したい」「プロファイルを追加したい」と言われたら必ず使用する。
 argument-hint: "[setup|update]"
 ---
@@ -11,12 +11,13 @@ argument-hint: "[setup|update]"
 # bswitch セットアップスキル
 
 backlog-switcher の初回セットアップ（`setup`）と config 更新（`update`）を対話的にガイドする。
+手順の正本はリポジトリの `README.md`（「2. セットアップ手順」）。このスキルはその順に沿って、入力を集めて config を組み立てる。
 
 ## 引数
 
 | 引数 | 意味 |
 |---|---|
-| `setup`（デフォルト）| 初回インストールから config 作成・シェル統合まで |
+| `setup`（デフォルト）| 初回インストールから config 作成・マスターの認可・MCP サーバーの設定まで |
 | `update` | 既存 config へのプロファイル追加・変更 |
 
 引数なし・判断できない場合は既存 config の有無で自動判定する。
@@ -30,6 +31,9 @@ backlog-switcher の初回セットアップ（`setup`）と config 更新（`up
 1. **事前に内容を提示して了承を取る** — 「以下の内容を `{パス}` に書き込みます。よいですか？」と確認してから実行する
 2. **書き込み失敗時はユーザーに委譲** — Claude が書き込めない場合（権限エラー等）は、実行すべきコマンドをそのまま提示してユーザーに実行してもらう
 3. **実行系コマンド（インストール等）も同様** — `uv tool install` など副作用のあるコマンドは事前に提示・了承確認してから Claude が実行する
+4. **ブラウザが開くコマンドはユーザーに実行してもらう** — マスターユーザーの認可（`bswitch status`）はユーザー自身のターミナルで実行してもらう
+
+**config に認証情報の値（Client Secret・トークン）を直接書くことは禁止。** 開発アプリの Client ID / Client Secret は 1Password の参照（`op://...`）で書く。
 
 ---
 
@@ -43,7 +47,7 @@ backlog-switcher の初回セットアップ（`setup`）と config 更新（`up
 echo "${BSWITCH_CONFIG:-$HOME/.config/backlog-switcher/config}"
 ```
 
-そのパスが存在すれば `update` モード、なければ `setup` モードで進む。
+そのパスが存在すれば `update` モード（Step 4 から）、なければ `setup` モードで進む。
 引数で明示された場合はそちらを優先する。
 
 ---
@@ -62,72 +66,26 @@ uv tool install git+https://github.com/ice1203/backlog-switcher
 
 ---
 
-### Step 2. BSWITCH_MASTER_API_KEY 確認
+### Step 2. Chrome プロファイルと開発アプリの準備（setup モードのみ）
 
-```bash
-echo "${BSWITCH_MASTER_API_KEY:+(set)}"
+README「2.2 Chrome プロファイルと開発アプリの準備」に沿って、ユーザーに次を準備してもらう:
+
+1. 仮想ユーザー（reader / writer）ごとの Chrome プロファイル（それぞれの仮想ユーザーで Backlog にログインしておく）
+2. MCP サーバー用の開発アプリ（Redirect URI: `http://localhost:3333/callback`）
+3. bswitch 用の開発アプリ（Redirect URI: `http://localhost:5034/callback`）
+
+2 と 3 の Client ID / Client Secret は 1Password に保存してもらう。終わったら、bswitch 用の開発アプリの参照を確認する:
+
+```
+bswitch 用の開発アプリの Client ID の 1Password の参照を入力してください（例: op://Personal/bswitch-app/client_id）:
+同じく Client Secret の参照を入力してください（例: op://Personal/bswitch-app/client_secret）:
 ```
 
-未設定の場合、1Password を使うかどうかをユーザーに確認し、`~/.zshrc` への追記内容を案内する。
-
-#### 1Password を使う場合（推奨）
-
-以下の wrapper 関数を `~/.zshrc` に追記する。これがシェル統合も兼ねるため `eval "$(command bswitch shell-init zsh)"` は**不要**。
-
-```bash
-bswitch() {
-  local api_key
-  api_key=$(op read "op://<Vault>/<Item>/credential") || return $?  # Vault名・項目名は各自の構成に合わせて変更
-  local output
-  output=$(BSWITCH_MASTER_API_KEY="$api_key" command bswitch "$@")
-  local exit_code=$?
-  if [[ -n "$output" ]]; then
-    eval "$output"
-  fi
-  return $exit_code
-}
-```
-
-1Password の項目は以下で作成する:
-- **項目名**: 任意（例: `My Backlog API Key`）— Vault 名・項目名は上記の参照パスに合わせて変更
-- **フィールド名**: `credential`
-- **値**: Backlog の個人設定画面で発行した API キー
-
-#### 1Password を使わない場合
-
-以下を `~/.zshrc` に追記する。`BSWITCH_MASTER_API_KEY` は direnv 等プロセス単位で注入できる方法で別途設定すること（`export` による常駐は非推奨）。
-
-```bash
-eval "$(command bswitch shell-init zsh)"
-```
+`op://` で始まらない値は受け付けない（値そのものを書いた可能性があるため、再入力を促す）。
 
 ---
 
-追記内容を提示して了承を得てから書き込む。Claude が書き込めない場合はユーザーに実行を依頼する。
-追記後: `source ~/.zshrc` で即時反映できることを伝える。
-
----
-
-### Step 3. Claude 再起動（setup モードのみ）
-
-Step 2 で `~/.zshrc` に追記した内容を反映するため、ユーザーに以下を依頼する:
-
-```
-.zshrc の設定を反映するため、一度 Claude を終了して `claude -c` で再起動してください。
-再起動後に続きから再開できます。
-```
-
-再起動後、`BSWITCH_MASTER_API_KEY` が有効かを確認してから次へ進む:
-
-```bash
-echo "${BSWITCH_MASTER_API_KEY:+(set)}"
-```
-
-`(set)` と表示されれば OK。
-
----
-
-### Step 4. スペースホスト名の確認
+### Step 3. スペースホスト名の確認
 
 `update` モードで既存 config に `space =` があれば自動取得する。
 
@@ -137,116 +95,32 @@ echo "${BSWITCH_MASTER_API_KEY:+(set)}"
 Backlog スペースのホスト名を入力してください（例: your-space.backlog.jp）:
 ```
 
-以降 `SPACE` 変数として保持する。
+---
+
+### Step 4. 仮想ユーザーと Chrome プロファイル
+
+`update` モードでは既存 config の値を使い、変更したいときだけ聞く。
+
+```
+writer ユーザーのメールアドレス（または数値ID）を入力してください:
+reader ユーザーのメールアドレス（または数値ID）を入力してください（不要の場合はスキップ）:
+writer で認可画面を開く Chrome のプロファイルのディレクトリ名を入力してください（例: Profile 2）:
+reader で認可画面を開く Chrome のプロファイルのディレクトリ名を入力してください（reader をスキップした場合は不要）:
+```
+
+プロファイルのディレクトリ名は、対象のプロファイルで `chrome://version` を開き、「プロフィール パス」の末尾で確認してもらう。
+reader をスキップした場合、config の `reader_user` / `reader_browser_profile` 行は省略する。
+メールアドレスとプロジェクトキーが正しいかは、Step 8 の `bswitch status` で確かめる。
 
 ---
 
-### Step 5. 仮想ユーザーのメールアドレス入力
+### Step 5. プロジェクトとプロファイル
 
-writer / reader ユーザーのメールアドレスを直接入力してもらう:
-
-```
-writer ユーザーのメールアドレスを入力してください:
-reader ユーザーのメールアドレスを入力してください（不要の場合はスキップ）:
-```
-
-入力されたメールアドレスが実際に存在するか API で確認する:
-
-```bash
-curl -s "https://${SPACE}/api/v2/users?apiKey=${BSWITCH_MASTER_API_KEY}" \
-  | python3 -c "
-import json, sys
-email = '${INPUT_EMAIL}'
-users = json.load(sys.stdin)
-match = [u for u in users if u.get('mailAddress') == email]
-if match:
-    print(f\"OK: id={match[0]['id']} name={match[0]['name']}\")
-else:
-    print('NOT FOUND')
-"
-```
-
-NOT FOUND の場合はメールアドレスの再入力を促す。
-reader をスキップした場合、config の `reader_user` / `reader_api_key_ref` 行は省略する。
-
----
-
-### Step 6. API キー設定方法の確認
+追加したいプロジェクトのキーを入力してもらう（Backlog のプロジェクトの URL や、プロジェクト一覧画面で確認できる）:
 
 ```
-仮想ユーザーの API キーをどのように管理しますか？
-
-1. 環境変数（BACKLOG_WRITER_API_KEY / BACKLOG_READER_API_KEY）
-2. 1Password 参照（op://Vault/Item/credential 形式）
-3. 後で手動設定する（config にプレースホルダーを入れる）
+追加したいプロジェクトキーを入力してください（複数はカンマ区切り。例: PROJ_A,PROJ_B）:
 ```
-
-選択に応じて config の `writer_api_key_ref` / `reader_api_key_ref` を決定する:
-
-| 選択 | config の値 |
-|---|---|
-| 1 (環境変数) | 行を省略（env fallback が使われる） |
-| 2 (1Password) | `writer_api_key_ref = op://MyVault/backlog-svc-writer/credential` |
-| 3 (後で) | `writer_api_key_ref = FIXME` |
-
-#### 選択 2（1Password）の場合
-
-以下の手順で 1Password に項目を作成するよう案内する:
-
-**writer 用**
-- **項目名**: 任意（例: `Backlog Writer API Key`）— 後述の参照パスに合わせる
-- **フィールド名**: `credential`
-- **値**: Backlog の writer 仮想ユーザーの API キー
-
-**reader 用**（reader を設定する場合）
-- **項目名**: 任意（例: `Backlog Reader API Key`）
-- **フィールド名**: `credential`
-- **値**: Backlog の reader 仮想ユーザーの API キー
-
-作成後、以下をそれぞれ質問して `op://Vault/Item/Field` 形式を組み立てる:
-
-```
-Vault 名を入力してください（例: Personal）:
-writer の項目名を入力してください（例: Backlog SVC Writer）:
-フィールド名を入力してください（デフォルト: credential）:
-```
-
-reader も同様に確認する（reader を設定した場合のみ）。
-
-入力値から参照パスを組み立てて提示し、確認を取る:
-```
-writer_api_key_ref = op://{Vault}/{Item}/{Field}
-```
-
----
-
-### Step 7. Backlog プロジェクト一覧取得
-
-```bash
-curl -s "https://${SPACE}/api/v2/projects?apiKey=${BSWITCH_MASTER_API_KEY}" \
-  | python3 -c "
-import json, sys
-projects = json.load(sys.stdin)
-for p in projects:
-    print(f\"{p['projectKey']}  {p['name']}\")
-"
-```
-
-取得した結果を使って、**Claude 自身のテキスト出力として**全件を番号付きで出力する（ツール実行結果に頼ってはならない。ツール出力は UI 上で折りたたまれており、ユーザーには見えない）。
-
-出力形式:
-
-```
-以下のプロジェクトが見つかりました。追加したい番号を入力してください（複数はカンマ区切り）:
-
-  1. KEY_A                    プロジェクトA
-  2. KEY_B                    プロジェクトB
-  ...（省略しない。全件出力する）
-
-番号を入力してください（例: 1,3,5）:
-```
-
-入力された番号からプロジェクトキーを解決する。
 
 permission ごとのプロファイルを自動生成して提示する。確認は取らず、案を見せてから修正があれば聞く。
 
@@ -255,7 +129,7 @@ permission ごとのプロファイルを自動生成して提示する。確認
 - reader が設定されている場合 → `read` のプロファイルを生成
 - プロファイル名 = プロジェクトキーを小文字・アンダースコアをハイフンに変換 + `-read` / `-write` / `-admin` サフィックス（例: `PROJ_A` → `proj-a-read`, `proj-a-write`, `proj-a-admin`）
 
-全プロジェクト分をまとめて提示して確認を取る:
+全プロジェクト分をまとめて提示する:
 
 ```
 以下の内容で config に追加します。よいですか？
@@ -277,7 +151,7 @@ permission = admin
 
 ---
 
-### Step 8. config 生成・更新
+### Step 6. config 生成・更新
 
 生成内容が決まったら、書き込む前に全文をユーザーに提示して了承を取る:
 
@@ -306,9 +180,11 @@ EOF
 [default]
 space = {SPACE}
 writer_user = {writer のメールアドレスまたは数値ID}
-reader_user = {reader のメールアドレスまたは数値ID}  ; reader スキップ時は省略
-writer_api_key_ref = {Step 5 で決定した値}
-reader_api_key_ref = {Step 5 で決定した値}          ; reader スキップ時は省略
+reader_user = {reader のメールアドレスまたは数値ID}      ; reader スキップ時は省略
+writer_browser_profile = {writer の Chrome プロファイル}
+reader_browser_profile = {reader の Chrome プロファイル}  ; reader スキップ時は省略
+oauth_client_id_ref = {Step 2 で確認した Client ID の参照}
+oauth_client_secret_ref = {Step 2 で確認した Client Secret の参照}
 default_duration = 8h
 
 [profile {プロファイル名}]
@@ -316,13 +192,57 @@ project = {プロジェクトキー}
 permission = {read|write|admin}
 ```
 
-**config ファイルへの API キーの直接書き込みは禁止。**
-
 書き込み後に `bswitch list` を実行して正常に読み込まれることを確認する。
 
 ---
 
-### Step 9. 完了サマリ
+### Step 7. シェル統合（setup モードのみ）
+
+`~/.zshrc` に以下がなければ、追記内容を提示して了承を得てから書き込む:
+
+```bash
+eval "$(command bswitch shell-init zsh)"
+```
+
+追記後: 新しいターミナルを開くか `source ~/.zshrc` で反映できることを伝える。
+
+---
+
+### Step 8. マスターユーザーの認可と config の確認
+
+ユーザー自身のターミナルで次を実行してもらう（ブラウザが開くため、Claude は実行しない）:
+
+```bash
+bswitch status
+```
+
+1. 既定のブラウザで Backlog の認可画面が開くので、マスターユーザー（人間）として許可してもらう
+2. 各プロファイルの参加状況が表示されれば成功。トークンはキーチェーンに保存される
+
+エラーになったときの見分け方:
+
+| 出力 | 対処 |
+|---|---|
+| `oauth_client_id_ref ... を 1Password から読めませんでした` | 1Password のロックを解除し、config の参照先を確認する |
+| `認可が拒否されました` | もう一度 `bswitch status` を実行し、認可画面で許可する |
+| `ポート 5034 で認可の結果を待ち受けられません` | ほかのプログラムがポートを使っていないか確認する。変える場合は config の `oauth_callback_port` と開発アプリの Redirect URI をそろえる |
+| メールアドレスが見つからない旨のエラー | Step 4 の `writer_user` / `reader_user` を直す |
+| プロジェクトへのユーザー一覧取得に失敗 | Step 5 のプロジェクトキーを直す（マスターユーザーがそのプロジェクトの管理者であることも確認する） |
+
+---
+
+### Step 9. MCP サーバーと Claude Code の設定（setup モードのみ）
+
+README「2.6 MCP サーバーと Claude Code の設定」に沿って案内する:
+
+1. MCP サーバーの env ファイルと `backlog-mcp-up` 関数（MCP サーバー用の開発アプリの参照を使う）
+2. `~/.claude/settings.json` の `env` に `"BROWSER": "bswitch-open-browser"` を追記する（既存の `env` を上書きしない）
+3. `claude mcp add --transport http --scope user backlog-oauth '${BSWITCH_MCP_URL}'` で MCP サーバーを登録する
+4. `backlog-mcp-up` で MCP サーバーを起動する
+
+---
+
+### Step 10. 完了サマリ
 
 ```
 ✅ セットアップ完了
@@ -332,47 +252,41 @@ config: {configパス}
 
 使い方:
   bswitch          # プロファイル選択 → 対象プロジェクトへ参加
+  claude           # 同じシェルで起動し、/mcp で backlog-oauth を認証
   bswitch list     # プロファイル一覧
   bswitch status   # 現在の参加状況・有効期限
   bswitch release  # 作業後のクリーンアップ
 ```
 
-config に `FIXME` が残っている場合はここで警告する。
-
 ---
 
-### Step 10. ステータスライン統合（任意）
+### Step 11. ステータスライン統合（任意）
 
 以下を案内して、希望すれば設定を手伝う:
 
 ```
-bswitch check の結果を Claude Code のステータスラインや starship・tmux に表示できます。
+bswitch check の結果（付与中のプロファイルと権限）を Claude Code のステータスラインや starship・tmux に表示できます。
 サンプルスクリプトが docs/examples/bswitch-statusline.js にあります。
 セットアップしますか？
 ```
 
-Claude Code の `statusline.js`・tmux・starship などから `node bswitch-statusline.js` を呼び出して使う構成を案内する。スクリプトは `docs/examples/bswitch-statusline.js` にある。ユーザーの環境に応じて配置場所を決めてもらい、各ツールの設定ファイルから呼び出す形を一緒に確認する。
+Claude Code の `statusline.js`・tmux・starship などから `node bswitch-statusline.js` を呼び出して使う構成を案内する。ユーザーの環境に応じて配置場所を決めてもらい、各ツールの設定ファイルから呼び出す形を一緒に確認する。
 
 ---
 
-### Step 11. Claude Code hook 連携（任意）
+### Step 12. Claude Code hook 連携（任意）
 
 以下を案内して、希望すれば設定を手伝う:
 
 ```
-Claude Code の hook を使うと、AI が意図しないプロジェクトへ書き込む事故を2段構えで防げます。
-
-1. PreToolUse hook（bswitch_key_guard.sh）
-   BACKLOG_API_KEY と付与記録が食い違っていたら、Backlog へアクセスするツール実行を deny します。
-
-2. SessionStart hook（bswitch_session_guard.sh）
-   セッション開始時に「作業ディレクトリ」と「付与中プロジェクト」を Claude に伝え、
-   対応しているかを冒頭1行で報告させます（例: ✅ bswitch — CUSTOMER_A (read) で整合）。
+Claude Code の SessionStart hook（bswitch_session_guard.sh）を使うと、
+セッション開始時に「作業ディレクトリ」と「付与中プロジェクト」を Claude に伝え、
+対応しているかを冒頭1行で報告させられます（例: ✅ bswitch — CUSTOMER_A (read) で整合）。
 
 サンプルと導入手順が docs/examples/claude-code-hooks.md にあります。
 セットアップしますか？
 ```
 
-スクリプトは `docs/examples/bswitch_key_guard.sh` と `docs/examples/bswitch_session_guard.sh` にある。`~/.claude/hooks/` へ配置し、`~/.claude/settings.json` の `hooks.PreToolUse` / `hooks.SessionStart` へ追記する構成を案内する。手順の詳細・settings.json の断片・deny 条件・注入内容の説明は `docs/examples/claude-code-hooks.md` にまとまっているため、それを参照しながら進める。
+スクリプトは `docs/examples/bswitch_session_guard.sh` にある。`~/.claude/hooks/` へ配置し、`~/.claude/settings.json` の `hooks.SessionStart` へ追記する構成を案内する。手順の詳細・settings.json の断片・注入内容の説明は `docs/examples/claude-code-hooks.md` にまとまっているため、それを参照しながら進める。
 
-`settings.json` を編集する際は、**既存の `hooks.PreToolUse` / `hooks.SessionStart` 配列を上書きせず要素として追記する**こと（他の hook が登録されている場合、配列ごと置き換えると失われる）。編集後に `python3 -m json.tool ~/.claude/settings.json > /dev/null` で JSON の妥当性を確認する。
+`settings.json` を編集する際は、**既存の `hooks.SessionStart` 配列を上書きせず要素として追記する**こと（他の hook が登録されている場合、配列ごと置き換えると失われる）。編集後に `python3 -m json.tool ~/.claude/settings.json > /dev/null` で JSON の妥当性を確認する。
