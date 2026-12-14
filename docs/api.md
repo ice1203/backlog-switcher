@@ -4,10 +4,11 @@
 
 ## 認証
 
-クエリパラメータ `apiKey` で渡す。
+bswitch は、マスターユーザーの OAuth のアクセストークンを `Authorization` ヘッダーで渡す（下の「OAuth 2.0」）。API キー（クエリパラメータ `apiKey`）は使わない。
 
 ```
-GET https://<space>/api/v2/users?apiKey=<key>
+GET https://<space>/api/v2/users
+Authorization: Bearer <access_token>
 ```
 
 ## OAuth 2.0
@@ -24,6 +25,9 @@ GET https://<space>/api/v2/users?apiKey=<key>
 - `redirect_uri` は開発アプリに登録した値と一致させる。`http://localhost:<port>/callback` を登録して使えることを実機で確認した
 - 開発アプリは https://backlog.com/developer/applications/ で登録する。backlog.jp のスペースでも使える
 - 認可画面 (`OAuth2AccessRequest.action`) は, 未登録の `client_id` を渡すと 404 を返す (実機)。別アプリの `client_id` (登録された Redirect URI が異なる) を渡したときも 404 だった
+- 認可画面で拒否すると, Backlog の画面 (`DenyOAuth2AccessRequest.action`, 「<アプリ名> からのアクセスを拒否しました」) が出るだけで, `redirect_uri` には戻らない (`error=access_denied` を返さない。実機)。クライアントには拒否が伝わらない
+- 許可したアプリを取り消す画面は, Backlog の個人設定にない (実機)。開発アプリの Client Secret だけを再発行する機能もなく, Client Secret を変えるには開発アプリを削除して登録し直す (実機)。開発アプリを削除したときに, 発行済みのトークンが無効になるかは確かめていない
+- プロジェクトユーザー・プロジェクト管理者の追加/削除/一覧と, ユーザー一覧は, `Authorization: Bearer <access_token>` で呼べる (実機, E2E テストで確認)
 
 ### Backlog MCP サーバーの OAuth モード
 

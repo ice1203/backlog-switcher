@@ -17,7 +17,9 @@ Backlogでは「何ができるか（閲覧のみ/編集可）」はユーザー
 
 1. config定義済みの**全プロジェクト**から両仮想ユーザーを除名（排他動作）
 2. 対象プロジェクトへ、permissionに応じた仮想ユーザーだけを参加させる
-3. 現在のシェルに `BACKLOG_SPACE` / `BACKLOG_DOMAIN` / `BACKLOG_PROJECT` / `BSWITCH_MCP_URL` を反映する
+3. 現在のシェルに `BSWITCH_MCP_URL` (MCP サーバーの接続先) を反映する
+
+参加・除名はマスターユーザーとして Backlog API を呼んで行います。マスターユーザーは bswitch が OAuth で認証し、トークンを OS のキーチェーンに保存します。API キーは使いません。
 
 仮想ユーザーは Backlog MCP サーバーの OAuth で認証します。OAuth のトークンにはスコープがなく、認可した仮想ユーザーの権限をすべて持ちますが、仮想ユーザーにできることは「参加しているプロジェクト」で絞られるため、強い権限のユーザーで AI に操作させるより安全になります。
 
@@ -109,6 +111,13 @@ uv tool install -e .
 
    </details>
 
+3. 同じ画面で、bswitch 用の開発アプリを MCP サーバー用とは別に登録し、Client ID と Client Secret を 1Password に保存する。bswitch がマスターユーザーの認可を受け取るためのアプリです
+
+   - Redirect URI: `http://localhost:5034/callback` (ポートを変えるときは、config の `oauth_callback_port` も同じ値にします)
+   - Application name: 例 `bswitch (自分の名前)`
+
+   開発アプリに登録できる Redirect URI は1つで、MCP サーバーの `/callback` とはポートも異なるため、MCP サーバー用のアプリとは分けます。
+
 ### 2.3 config作成
 
 `~/.config/backlog-switcher/config`（INI形式）を作成します。パスは環境変数 `BSWITCH_CONFIG` で上書き可能です。
@@ -122,6 +131,9 @@ writer_browser_profile = Profile 2     ; writer で認可画面を開く Chrome 
 reader_browser_profile = Profile 3     ; reader で認可画面を開く Chrome のプロファイル（同上）
 mcp_url = http://localhost:3333/mcp    ; 任意。MCP サーバーの接続先（省略時はこの値）
 default_duration = 8h       ; 任意。--duration未指定時の有効期限（未設定なら8h）
+oauth_client_id_ref = op://<保管庫>/<項目>/client_id         ; bswitch 用の開発アプリの Client ID の 1Password の参照
+oauth_client_secret_ref = op://<保管庫>/<項目>/client_secret ; 同じく Client Secret の参照
+oauth_callback_port = 5034  ; 任意。マスターの認可を受け取るポート（省略時はこの値）
 
 [profile customer-a]
 project = CUSTOMER_A        ; Backlogプロジェクトキー
@@ -135,16 +147,24 @@ permission = write
 - `writer_user` と `reader_user` は、少なくとも一方を設定します。片方だけのときは、その権限のプロファイルだけを使えます
 - `writer_browser_profile` / `reader_browser_profile` には、仮想ユーザーでログインした Chrome プロファイルのディレクトリ名を書きます。ディレクトリ名は、対象のプロファイルで `chrome://version` を開き、「プロフィール パス」の末尾で確認します
 - `mcp_url` は `http://` または `https://` で始まる URL で書きます。MCP サーバーの接続先が `http://localhost:3333/mcp` 以外のとき (リモートの MCP サーバーを使うときなど) に書きます。`bswitch switch` はこの値を `BSWITCH_MCP_URL` に設定し、`bswitch-open-browser` はこの URL のホストを MCP サーバーとして扱います
+- `oauth_client_id_ref` / `oauth_client_secret_ref` は、`op://` で始まる 1Password の参照で書きます（値そのものは書けません）。bswitch は、マスターユーザーの認可とトークンの更新のときだけ `op read` で読みます。`list` / `restore` / `check` など Backlog API を呼ばないコマンドは、この2つがなくても動きます
 
 configが存在しない場合、`bswitch` はサンプルconfigをstderrに表示して終了します（自動生成はしません）。
 
-### 2.4 マスターAPIキーの設定
+### 2.4 マスターユーザーの認可
 
-`BSWITCH_MASTER_API_KEY` にマスターユーザー（人間）自身のBacklog APIキーを設定します。bswitchが読む唯一の入力用キーです。
+`bswitch status` を実行すると、既定のブラウザで Backlog の認可画面が開きます。マスターユーザー（人間）として許可すると、bswitch はトークンを受け取り、状態を表示します。
 
 ```bash
-export BSWITCH_MASTER_API_KEY="..."
+bswitch status
+# → ブラウザでマスターユーザーとして認可してください: https://your-space.backlog.jp/OAuth2AccessRequest.action?...
 ```
+
+- 受け取ったアクセストークンとリフレッシュトークンは、OS のキーチェーン（サービス名 `bswitch`、アカウント名はスペースのホスト名）に保存します。config・state.json・環境変数には書きません
+- アクセストークン（有効期間1時間）が切れたら、bswitch がリフレッシュトークンで更新します。更新できないとき（リフレッシュトークンが無効になったときなど）は、`switch` / `release` / `status` が認可画面を開き直します
+- 認可を待つ間だけ、bswitch は `localhost:5034`（`oauth_callback_port`）で待ち受けます。5分以内に許可しないとエラーで終了します
+- 認可画面で拒否しても、Backlog は bswitch に結果を返しません。許可しない場合は、ターミナルで Ctrl+C を押して中断します
+- 保存したトークンは `bswitch logout` で削除できます
 
 ### 2.5 シェル統合の追記
 
@@ -237,7 +257,7 @@ bswitch list
 bswitch switch customer-a-read
 
 # → reader が CUSTOMER_A に参加する
-# → BACKLOG_PROJECT に CUSTOMER_A、BSWITCH_MCP_URL に MCP サーバーの接続先がセットされる
+# → BSWITCH_MCP_URL に MCP サーバーの接続先がセットされる
 # → 同じシェルで起動した Claude Code は、MCP サーバーを通じて reader として Backlog を操作する
 ```
 
@@ -253,7 +273,7 @@ bswitch switch customer-a-write
 # 作業終了 → 参加中のプロジェクトから仮想ユーザーを除名
 bswitch release
 
-# → BSWITCH_MCP_URL 等がunsetされる
+# → BSWITCH_MCP_URL がunsetされる
 ```
 
 ### 3.2 Claude Code から Backlog を操作する
@@ -284,6 +304,8 @@ claude
   | `config を読めない` / `設定ファイルが見つかりません` | メッセージにある config の誤りを直す（config がないときは「2.3 config作成」） |
   | `open` 自身のエラー（`Unable to find application named 'Google Chrome'` など。`bswitch-open-browser: エラー:` は付かない） | Google Chrome が入っているか、プロファイル名（`chrome://version` の「プロフィール パス」の末尾）が合っているかを確かめる |
 
+- **Backlog CLI (bee) はログイン中のユーザーで操作する**: bswitch が切り替えるのは、MCP サーバーを通じて操作する仮想ユーザーだけです。bee の認証は切り替えないため、bee はそのとき bee にログインしているユーザー（通常はマスターユーザー）として操作します
+
 ### 3.4 便利な機能
 
 ```bash
@@ -301,13 +323,16 @@ bswitch status
 
 # 期限切れの付与を手動で解除
 bswitch enforce
+
+# キーチェーンに保存したマスターのトークンを削除
+bswitch logout
 ```
 
 ### 3.5 ポイント
 
 - `switch` するたびに**前のプロファイルは自動で解除**されます（排他動作）。手動で `release` してから `switch` する必要はありません。
 - `release` は「参加中の付与を外す」コマンドです。作業終了時に使います。state.jsonが消えた等で残留参加が疑われる場合は `bswitch release --all` でconfig定義済みの全プロジェクトを走査して回収できます。
-- シェル統合（`eval "$(command bswitch shell-init zsh)"`）を入れないと、`BSWITCH_MCP_URL` 等の環境変数は実際にはセットされません（stdoutに出力されるだけです。ターミナルに直接出力したときは警告も出ます）。
+- シェル統合（`eval "$(command bswitch shell-init zsh)"`）を入れないと、`BSWITCH_MCP_URL` は実際にはセットされません（stdoutに出力されるだけです。ターミナルに直接出力したときは警告も出ます）。
 - `--duration` を指定しなくても、configに `default_duration = 8h` と書いておけば自動で期限付きになります。
 
 ### 3.6 サブコマンド一覧
@@ -336,16 +361,13 @@ bswitch switch --multi
 bswitch switch customer-a --duration 2h
 ```
 
-複数プロファイルを選択した場合、`BACKLOG_PROJECT` はセットされません（`unset`）。単一プロジェクトに決め打ちすると、外部ツールが誤ったプロジェクトをデフォルト扱いする事故につながるためです。
-
 #### `bswitch restore`（短縮形: `bswitch r`）
 
-state.jsonに記録された付与中の権限に合わせて、`switch` と同じ環境変数（`BACKLOG_SPACE` / `BACKLOG_DOMAIN` / `BACKLOG_PROJECT` / `BSWITCH_MCP_URL`）だけを現在のシェルにセットします。別のターミナルで `switch` した付与を、このシェルの Claude Code から使いたいときに実行します。
+state.jsonに記録された付与中の権限に合わせて、`switch` と同じ環境変数（`BSWITCH_MCP_URL`）だけを現在のシェルにセットします。別のターミナルで `switch` した付与を、このシェルの Claude Code から使いたいときに実行します。
 
 - 環境変数がセットされるのは、このコマンドを明示的に実行したときだけです（shell-init等から自動で呼ばれることはありません）
-- Backlog APIを呼ばず、`BSWITCH_MASTER_API_KEY` も不要です。参加・除名・期限延長は行わないため、このコマンドで新たにプロジェクトへアクセスできるようになることはありません
+- Backlog APIを呼ばず、マスターのトークンも使いません。参加・除名・期限延長は行わないため、このコマンドで新たにプロジェクトへアクセスできるようになることはありません
 - 期限切れの付与は対象外です。有効な付与が0件なら、`release` と同じ環境変数をunsetしてからエラー（終了コード1）で終了します（`bswitch switch <profile>` を実行してください）
-- 付与中のプロジェクトが複数ある場合、`BACKLOG_PROJECT` はunsetされます
 
 ```bash
 bswitch restore
@@ -354,7 +376,7 @@ bswitch r       # 同じ動作
 
 #### `bswitch release [--all]`
 
-state.jsonに記録された参加中プロジェクトから両仮想ユーザーを除名し、環境変数をunsetします。付与記録が0件ならAPIは呼びません。
+state.jsonに記録された参加中プロジェクトから両仮想ユーザーを除名し、`BSWITCH_MCP_URL` をunsetします。API キー方式の版 (v0.1.0) が設定した `BACKLOG_API_KEY` / `BACKLOG_SPACE` / `BACKLOG_DOMAIN` / `BACKLOG_PROJECT` もunsetします。付与記録が0件ならAPIは呼びません。
 
 `--all` を付けると、config定義済みの全プロジェクトを走査して除名します。state.json消失等で通常のreleaseから漏れた残留参加を回収する回復経路です（プロジェクト数×4回の更新系API呼び出しを消費するため、通常は不要です）。
 
@@ -381,10 +403,29 @@ bswitch list
 
 #### `bswitch enforce`
 
-期限切れの付与だけを解除します（定期実行用）。解除対象がなければ何もせず終了コード0です。他の全サブコマンドも冒頭で同じ処理（遅延強制）を自動的に行うため、通常は明示的に呼ぶ必要はありません。定期実行のセットアップは「5. launchdによるenforce定期実行の手動セットアップ手順」を参照してください。
+期限切れの付与だけを解除します（定期実行用）。解除対象がなければ、マスターのトークンにも触れずに終了コード0で終わります。`switch` / `release` / `status` も冒頭で同じ処理（遅延強制）を行います。定期実行のセットアップは「5. launchdによるenforce定期実行の手動セットアップ手順」を参照してください。
+
+`enforce` はブラウザでの認可をしません。キーチェーンに保存したトークンで動き、トークンを更新できないときは、除名せずにエラー（終了コード1）で終了します。そのときは、ターミナルで `bswitch status` を実行して認可し直してください。
 
 ```bash
 bswitch enforce
+```
+
+#### `bswitch check`
+
+期限内の付与を JSON で stderr に出力します。SessionStart hook とステータスラインのサンプルが読みます（「6.」「7.」）。Backlog APIは呼びません。
+
+```bash
+bswitch check
+# [{"profile": "customer-a", "project": "CUSTOMER_A", "permission": "read", "expires_at": "2026-11-15T18:00:00+00:00"}]
+```
+
+#### `bswitch logout`
+
+キーチェーンに保存したマスターのトークンを削除します。保存していなくても終了コード0です。次に `switch` / `release` / `status` を実行すると、認可画面が開きます。
+
+```bash
+bswitch logout
 ```
 
 #### `bswitch shell-init zsh`
@@ -411,32 +452,26 @@ Grantedと同様、子プロセスは親シェルの環境変数を変更でき�
 
 ## 5. launchdによるenforce定期実行の手動セットアップ手順
 
-`--duration` 付きで付与した権限は、どのサブコマンドを実行しても冒頭で自動的に期限切れチェック（遅延強制）が働きますが、しばらくbswitchを実行しない場合に備えて `bswitch enforce` を定期実行しておくと安全です。自動インストールは提供しないため、以下の手順で手動セットアップしてください。
+Backlog のプロジェクトへの参加には期限を設定できないため、`--duration` の期限が来ても、誰かが外すまで仮想ユーザーはプロジェクトに参加したままです。`switch` / `release` / `status` も冒頭で期限切れの付与を外しますが、しばらく bswitch を実行しない場合に備えて `bswitch enforce` を定期実行しておきます。自動インストールは提供しないため、以下の手順で手動セットアップしてください。
 
-**重要**: `BSWITCH_MASTER_API_KEY` をplist等のファイルに直接書かないでください。plistから起動するラッパースクリプトが、実行時にmacOS KeychainまたはFile 1Password CLI経由でキーを取得する構成にします。
+`enforce` は、キーチェーンに保存したマスターのトークンで動きます。ファイルに認証情報を書く必要はありません。
 
-### 5.1 方式A: macOS Keychainを使う
+### 5.1 前提
 
-1. マスターAPIキーをKeychainに登録する（一度だけ、手動で実行）。
+- 「2.4 マスターユーザーの認可」を済ませ、キーチェーンにトークンがあること
+- トークンの更新にはクライアントシークレットが要るため、`enforce` は更新のときに `op read` を実行します。1Password がロックされていると更新できず、その回の `enforce` は除名せずにエラーで終わります（ログに理由が出ます）。1Password のロックを解除したあとの回で除名されます
+- launchd から動いた `enforce` が `op read` を実行すると、1Password のロックを解除していても、画面にアクセスの許可や解除の承認を求めるダイアログが出ることがあります（ターミナル以外から `op` を使うため）。承認しなかった回は除名されず、次の回に持ち越します。ダイアログが出るのは、期限切れの付与を外すときにトークンの更新も必要な場合だけです
+- リフレッシュトークンが無効になったとき（`bswitch logout` のあとなど）も、`enforce` はブラウザを開かずにエラーで終わります。ターミナルで `bswitch status` を実行して認可し直してください
 
-   ```bash
-   security add-generic-password -a "$USER" -s bswitch-master-api-key -w "<マスターAPIキー>"
-   ```
+### 5.2 セットアップ
 
-2. ラッパースクリプトを作成する（`~/.local/bin/bswitch-enforce.sh`）。
-
-   ```bash
-   #!/bin/zsh
-   set -euo pipefail
-   export BSWITCH_MASTER_API_KEY="$(security find-generic-password -a "$USER" -s bswitch-master-api-key -w)"
-   exec uv run --project /path/to/backlog-switcher bswitch enforce
-   ```
+1. `bswitch` のパスを確かめる（`uv tool install` で入れた場合は通常 `~/.local/bin/bswitch`）。
 
    ```bash
-   chmod +x ~/.local/bin/bswitch-enforce.sh
+   command -v bswitch
    ```
 
-3. launchd用plistを作成する（`~/Library/LaunchAgents/com.example.bswitch-enforce.plist`）。**APIキーの値はplistに一切含めません。**
+2. launchd用plistを作成する（`~/Library/LaunchAgents/com.example.bswitch-enforce.plist`）。`<username>` は自分のユーザー名に置き換えます。
 
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -447,8 +482,14 @@ Grantedと同様、子プロセスは親シェルの環境変数を変更でき�
        <string>com.example.bswitch-enforce</string>
        <key>ProgramArguments</key>
        <array>
-           <string>/Users/<username>/.local/bin/bswitch-enforce.sh</string>
+           <string>/Users/<username>/.local/bin/bswitch</string>
+           <string>enforce</string>
        </array>
+       <key>EnvironmentVariables</key>
+       <dict>
+           <key>PATH</key>
+           <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+       </dict>
        <key>StartInterval</key>
        <integer>300</integer>
        <key>StandardOutPath</key>
@@ -459,30 +500,30 @@ Grantedと同様、子プロセスは親シェルの環境変数を変更でき�
    </plist>
    ```
 
-4. 読み込んで有効化する。
+   `EnvironmentVariables` の `PATH` は、`enforce` がトークンの更新で実行する `op` を見つけるためのものです。`command -v op` の結果のディレクトリが含まれるようにします。
+
+3. 読み込んで有効化する。
 
    ```bash
    launchctl load ~/Library/LaunchAgents/com.example.bswitch-enforce.plist
    ```
 
-5. 停止・削除する場合。
+4. 停止・削除する場合。
 
    ```bash
    launchctl unload ~/Library/LaunchAgents/com.example.bswitch-enforce.plist
    ```
 
-### 5.2 方式B: 1Password CLIを使う
+### 5.3 トークンが漏れたとき
 
-ラッパースクリプトを以下のように変更するだけで、Keychainの代わりに1Password CLIからマスターキーを取得できます（1Password CLIがデスクトップアプリ連携でロック解除済みであることが前提）。
+Backlog の個人設定には、許可したアプリを取り消す画面がありません。開発アプリを作り直して、Client ID と Client Secret を入れ替えます。
 
-```bash
-#!/bin/zsh
-set -euo pipefail
-export BSWITCH_MASTER_API_KEY="$(op read op://MyVault/backlog-master-api-key/credential)"
-exec uv run --project /path/to/backlog-switcher bswitch enforce
-```
+1. `bswitch logout` でキーチェーンのトークンを削除する
+2. Backlog Developer サイトで bswitch 用の開発アプリを削除し、同じ Redirect URI (`http://localhost:5034/callback`) で登録し直す（「2.2」の手順3）
+3. 新しい Client ID と Client Secret で 1Password の値を差し替える
+4. ターミナルで `bswitch status` を実行して認可し直す
 
-plistの設定手順は方式Aと同じです（`ProgramArguments` が指すスクリプトの中身だけが異なります）。
+アクセストークンは最長1時間で切れます。リフレッシュトークンは、更新に Client Secret が必要なため、それだけでは使えません。開発アプリを削除したときに発行済みのトークンが無効になるかは、確かめていません。
 
 ## 6. ステータスライン統合
 
@@ -491,24 +532,19 @@ plistの設定手順は方式Aと同じです（`ProgramArguments` が指すス�
 ### 出力例
 
 ```
-🔀 customer-a(write)   # プロファイルと権限が表示される
-🔀 キー不一致          # BACKLOG_API_KEY が期待値と不一致
-🔀 NOT_SET             # BACKLOG_API_KEY 未設定
-(何も出力しない)        # 付与なし、または bswitch 未インストール
+🔀 customer-a(write)   # 付与中のプロファイルと権限
+(何も出力しない)        # 期限内の付与なし、または bswitch 未インストール
 ```
 
 Claude Code の `statusline.js`・tmux・starship などから `node bswitch-statusline.js` を呼び出して使います。スクリプト全文は [`docs/examples/bswitch-statusline.js`](docs/examples/bswitch-statusline.js) を参照してください。
 
 ## 7. Claude Code hook 連携
 
-Claude Code の hook と組み合わせると、AI エージェントが意図しないプロジェクトへ書き込む事故を2段構えで防げます。サンプルスクリプトと導入手順を [`docs/examples/claude-code-hooks.md`](docs/examples/claude-code-hooks.md) に用意しています。
+Claude Code の `SessionStart` hook と組み合わせると、AI エージェントが意図しないプロジェクトへ書き込む事故に、作業を始める前に気づけます。サンプルスクリプトと導入手順を [`docs/examples/claude-code-hooks.md`](docs/examples/claude-code-hooks.md) に用意しています。
 
 | hook | スクリプト | 役割 | 強制力 |
 |---|---|---|---|
-| `PreToolUse` | [`bswitch_key_guard.sh`](docs/examples/bswitch_key_guard.sh) | **キー整合の強制ブロック**。`BACKLOG_API_KEY` と付与記録（state.json）が食い違っていたら、Backlog へアクセスするツール実行を deny する | あり |
 | `SessionStart` | [`bswitch_session_guard.sh`](docs/examples/bswitch_session_guard.sh) | **プロジェクト整合の注意喚起**。作業ディレクトリと付与中プロジェクトをコンテキストへ注入し、対応しているかを AI 自身に判定・報告させる | なし |
-
-`bswitch check` は「キーが壊れていないか」しか判定できません。同じターミナルで別プロファイルへ `switch` してから元のディレクトリに戻った場合、キーと付与記録は一致するため `OK` になり、PreToolUse hook も素通りします。SessionStart hook はこの穴を埋めます。
 
 ### SessionStart hook の動作
 
@@ -517,13 +553,12 @@ Claude Code の hook と組み合わせると、AI エージェントが意図�
 ```
 ✅ **bswitch** — `CUSTOMER_A` (read) で整合
 🚨 **bswitch: プロジェクト不一致** — この作業ディレクトリは `顧客A` に見えますが、付与中は `CUSTOMER_B` (write) です
-🚨 **bswitch: キー不整合 (MISMATCH)** — ... `bswitch switch <profile>` を再実行してください
 ❓ **bswitch: 判断不能** — `CUSTOMER_A` (read) 付与中。この作業ディレクトリとの対応が判断できません
 ```
 
-Backlog を操作するかどうかに関わらずセッション開始時に1回判定させるため、Backlog と無関係な作業でもズレに気づけます。付与0件かつ `BACKLOG_API_KEY` 未設定のときは何も注入しないため、Backlog を使わないプロジェクトでの作業にノイズは出ません。
+Backlog を操作するかどうかに関わらずセッション開始時に1回判定させるため、Backlog と無関係な作業でもズレに気づけます。期限内の付与が0件のときは何も注入しないため、Backlog を使わないプロジェクトでの作業にノイズは出ません。
 
-`SessionStart` hook は仕様上ツール実行をブロックできないため、これは注意喚起です。強制力のあるブロックは PreToolUse hook（キー整合）が担います。
+`SessionStart` hook は仕様上ツール実行をブロックできないため、これは注意喚起です。
 
 ## 開発
 
@@ -532,5 +567,12 @@ uv sync
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest              # 単体テスト（実APIは呼ばない）
-BSWITCH_E2E=1 BSWITCH_E2E_SPACE=... BSWITCH_MASTER_API_KEY=... uv run pytest tests/e2e/
+```
+
+E2E テストは、`BSWITCH_E2E_SPACE` のスペースの、`BSWITCH_E2E_PROJECT` で指定したプロジェクトだけを操作します（2人の仮想ユーザーの参加・除名と、writer のプロジェクト管理者フラグの付け外し。最後に2人とも外します）。マスターのトークンはキーチェーンから読むため、先にそのスペースの config で `bswitch status` を実行して認可しておきます（E2E はブラウザを開きません）。
+
+```bash
+BSWITCH_E2E=1 BSWITCH_E2E_SPACE=... BSWITCH_E2E_PROJECT=... BSWITCH_E2E_WRITER_EMAIL=... BSWITCH_E2E_READER_EMAIL=... \
+  BSWITCH_E2E_OAUTH_CLIENT_ID_REF=op://... BSWITCH_E2E_OAUTH_CLIENT_SECRET_REF=op://... \
+  uv run pytest tests/e2e/
 ```

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from bswitch.models import DEFAULT_MCP_URL, PERMISSIONS, DefaultConfig, Profile
+from bswitch.models import DEFAULT_MCP_URL, DEFAULT_OAUTH_CALLBACK_PORT, PERMISSIONS, DefaultConfig, Profile
 
 #: 既定のconfigファイルパス。
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "backlog-switcher" / "config"
@@ -27,6 +27,9 @@ writer_browser_profile = Profile 1     ; writerで認可画面を開くChromeの
 reader_browser_profile = Profile 2     ; readerで認可画面を開くChromeのプロファイル（同上）
 mcp_url = http://localhost:3333/mcp    ; 任意。MCPサーバーの接続先（省略時はこの値）
 default_duration = 8h       ; 任意。--duration未指定時の有効期限（未設定なら8h）
+oauth_client_id_ref = op://Vault/bswitch-app/client_id         ; bswitch用の開発アプリのClient IDの1Password参照
+oauth_client_secret_ref = op://Vault/bswitch-app/client_secret ; 同じくClient Secretの参照
+oauth_callback_port = 5034  ; 任意。マスターの認可を受け取るポート（省略時はこの値）
 
 [profile customer-a]
 project = CUSTOMER_A        ; Backlogプロジェクトキー
@@ -113,6 +116,15 @@ def _parse_default(parser: configparser.ConfigParser) -> DefaultConfig:
     mcp_url = _optional("mcp_url") or DEFAULT_MCP_URL
     _validate_mcp_url(mcp_url)
 
+    # マスターの認証が要らないコマンド (list / restore など) を止めないため、読み込み時は省略可とする。
+    oauth_refs = {key: _optional(key) for key in ("oauth_client_id_ref", "oauth_client_secret_ref")}
+    for key, value in oauth_refs.items():
+        if value is not None and not value.startswith("op://"):
+            # 値そのものを書いた可能性があるため、メッセージに値を含めない。
+            raise ConfigError(f"[default]: {key} は 1Password の参照 (op://...) で書いてください")
+
+    oauth_callback_port = _parse_port(_optional("oauth_callback_port"))
+
     return DefaultConfig(
         space=space,
         writer_user=writer_user,
@@ -121,7 +133,19 @@ def _parse_default(parser: configparser.ConfigParser) -> DefaultConfig:
         mcp_url=mcp_url,
         writer_browser_profile=_optional("writer_browser_profile"),
         reader_browser_profile=_optional("reader_browser_profile"),
+        oauth_client_id_ref=oauth_refs["oauth_client_id_ref"],
+        oauth_client_secret_ref=oauth_refs["oauth_client_secret_ref"],
+        oauth_callback_port=oauth_callback_port,
     )
+
+
+def _parse_port(value: str | None) -> int:
+    """oauth_callback_port を 1〜65535 の整数として読む。省略時は既定値。"""
+    if value is None:
+        return DEFAULT_OAUTH_CALLBACK_PORT
+    if not value.isdigit() or not 1 <= int(value) <= 65535:
+        raise ConfigError(f"[default]: oauth_callback_port は 1〜65535 の整数にしてください（指定値: '{value}'）")
+    return int(value)
 
 
 #: 仮想ユーザーの API キーの参照先。config に書かれていたらエラーにする。

@@ -245,3 +245,62 @@ def test_get_profile_unknown_raises_configerror(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError):
         config.get_profile("nope")
+
+
+# -- マスターの OAuth の設定 (テストケース 1〜3) -----------------------------
+
+
+def test_oauth_client_refs_are_optional(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, VALID_INI))
+
+    assert config.default.oauth_client_id_ref is None
+    assert config.default.oauth_client_secret_ref is None
+
+
+def test_oauth_client_refs_are_read_as_is(tmp_path: Path) -> None:
+    content = VALID_INI.replace(
+        "default_duration = 8h\n",
+        "default_duration = 8h\n"
+        "oauth_client_id_ref = op://Vault/bswitch app/client id\n"
+        "oauth_client_secret_ref = op://Vault/bswitch app/client secret\n",
+    )
+
+    config = load_config(_write(tmp_path, content))
+
+    assert config.default.oauth_client_id_ref == "op://Vault/bswitch app/client id"
+    assert config.default.oauth_client_secret_ref == "op://Vault/bswitch app/client secret"
+
+
+@pytest.mark.parametrize("key", ["oauth_client_id_ref", "oauth_client_secret_ref"])
+def test_oauth_client_ref_without_op_scheme_raises_without_value(tmp_path: Path, key: str) -> None:
+    content = VALID_INI.replace("default_duration = 8h\n", f"default_duration = 8h\n{key} = raw-secret-value\n")
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(_write(tmp_path, content))
+
+    message = str(exc_info.value)
+    assert key in message
+    assert "op://" in message
+    assert "raw-secret-value" not in message
+
+
+def test_oauth_callback_port_defaults_to_5034(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, VALID_INI))
+
+    assert config.default.oauth_callback_port == 5034
+
+
+def test_oauth_callback_port_is_used_as_written(tmp_path: Path) -> None:
+    content = VALID_INI.replace("default_duration = 8h\n", "default_duration = 8h\noauth_callback_port = 5099\n")
+
+    config = load_config(_write(tmp_path, content))
+
+    assert config.default.oauth_callback_port == 5099
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "65536", "-1", "50.5"])
+def test_invalid_oauth_callback_port_raises_configerror(tmp_path: Path, value: str) -> None:
+    content = VALID_INI.replace("default_duration = 8h\n", f"default_duration = 8h\noauth_callback_port = {value}\n")
+
+    with pytest.raises(ConfigError, match="oauth_callback_port"):
+        load_config(_write(tmp_path, content))

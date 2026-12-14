@@ -352,11 +352,11 @@ def test_multi_write_and_admin_mixed_is_allowed(
 
 
 # ---------------------------------------------------------------------------
-# --multi: BACKLOG_PROJECT の unset / export
+# --multi: 出力はプロジェクトの数に左右されない
 # ---------------------------------------------------------------------------
 
 
-def test_multi_two_or_more_profiles_unsets_backlog_project(
+def test_multi_profiles_output_same_lines_as_single(
     fake_client: FakeBacklogClient, numeric_config: DefaultConfig, state: State
 ) -> None:
     profile_a = Profile(name="a", project="P1", permission="write")
@@ -364,18 +364,7 @@ def test_multi_two_or_more_profiles_unsets_backlog_project(
 
     lines, _ = switcher.switch([profile_a, profile_b], [profile_a, profile_b], numeric_config, None, fake_client, state)
 
-    assert "unset BACKLOG_PROJECT" in lines
-    assert not any(line.startswith("export BACKLOG_PROJECT") for line in lines)
-
-
-def test_multi_single_selection_sets_backlog_project(
-    fake_client: FakeBacklogClient, numeric_config: DefaultConfig, state: State
-) -> None:
-    profile = Profile(name="w", project="P1", permission="write")
-
-    lines, _ = switcher.switch([profile], [profile], numeric_config, None, fake_client, state)
-
-    assert "export BACKLOG_PROJECT=P1" in lines
+    assert lines == ["unset BACKLOG_API_KEY", MCP_URL_LINE]
 
 
 # ---------------------------------------------------------------------------
@@ -894,17 +883,12 @@ def test_switch_writer_only_config_works_for_write_permission(fake_client: FakeB
 def test_switch_outputs_mcp_url_and_unsets_api_key(
     fake_client: FakeBacklogClient, numeric_config: DefaultConfig, state: State
 ) -> None:
-    """テストケース7: export BACKLOG_API_KEY がなく、unset BACKLOG_API_KEY と export BSWITCH_MCP_URL がある。"""
+    """テストケース 24: unset BACKLOG_API_KEY と export BSWITCH_MCP_URL だけを出す。"""
     profile = Profile(name="p", project="P1", permission="write")
 
     lines, _ = switcher.switch([profile], [profile], numeric_config, None, fake_client, state)
 
-    assert not any(line.startswith("export BACKLOG_API_KEY") for line in lines)
-    assert "unset BACKLOG_API_KEY" in lines
-    assert MCP_URL_LINE in lines
-    assert "export BACKLOG_SPACE=test-space.backlog.com" in lines
-    assert "export BACKLOG_DOMAIN=test-space.backlog.com" in lines
-    assert "export BACKLOG_PROJECT=P1" in lines
+    assert lines == ["unset BACKLOG_API_KEY", MCP_URL_LINE]
 
 
 def test_switch_outputs_configured_mcp_url(fake_client: FakeBacklogClient, state: State) -> None:
@@ -915,19 +899,6 @@ def test_switch_outputs_configured_mcp_url(fake_client: FakeBacklogClient, state
     lines, _ = switcher.switch([profile], [profile], config, None, fake_client, state)
 
     assert "export BSWITCH_MCP_URL=https://mcp.example.com/mcp" in lines
-
-
-def test_switch_does_not_record_key_fingerprint(
-    fake_client: FakeBacklogClient, numeric_config: DefaultConfig, state: State
-) -> None:
-    """テストケース10: switch した後の付与に fingerprint が記録されない。"""
-    profile_a = Profile(name="a", project="P1", permission="write")
-    profile_b = Profile(name="b", project="P2", permission="admin")
-
-    switcher.switch([profile_a, profile_b], [profile_a, profile_b], numeric_config, None, fake_client, state)
-
-    assert len(state.grants) == 2
-    assert all(g.key_fingerprint is None for g in state.grants)
 
 
 def _grant(
@@ -952,33 +923,9 @@ def test_restore_outputs_same_lines_as_switch(
     profile = Profile(name="p", project="P1", permission="write")
     switch_lines, _ = switcher.switch([profile], [profile], numeric_config, None, fake_client, state)
 
-    restore_lines = switcher.restore(numeric_config, switcher.active_grants(state))
+    restore_lines = switcher.restore(numeric_config)
 
     assert restore_lines == switch_lines
-
-
-def test_restore_accepts_old_state_with_fingerprint(numeric_config: DefaultConfig) -> None:
-    """テストケース12: fingerprint が記録された古い state.json でも restore はエラーにならない。"""
-    state = State.from_dict(
-        {
-            "grants": [
-                {
-                    "profile": "P1-read",
-                    "project": "P1",
-                    "user_id": 100,
-                    "permission": "read",
-                    "expires_at": None,
-                    "key_fingerprint": "0" * 64,
-                }
-            ],
-            "user_id_cache": {},
-        }
-    )
-
-    lines = switcher.restore(numeric_config, switcher.active_grants(state))
-
-    assert MCP_URL_LINE in lines
-    assert "export BACKLOG_PROJECT=P1" in lines
 
 
 def test_active_grants_returns_only_unexpired_grants_and_treats_exact_expiry_as_expired() -> None:
@@ -991,15 +938,6 @@ def test_active_grants_returns_only_unexpired_grants_and_treats_exact_expiry_as_
     state = State(grants=[active, expired, unlimited, exact])
 
     assert switcher.active_grants(state, now=now) == [active, unlimited]
-
-
-def test_restore_multiple_projects_unsets_backlog_project(numeric_config: DefaultConfig) -> None:
-    grants = [_grant("write", project="P1"), _grant("admin", project="P2")]
-
-    lines = switcher.restore(numeric_config, grants)
-
-    assert MCP_URL_LINE in lines
-    assert "unset BACKLOG_PROJECT" in lines
 
 
 def test_release_unset_line_includes_mcp_url_and_api_key(

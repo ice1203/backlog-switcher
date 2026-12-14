@@ -74,7 +74,7 @@ def test_state_json_has_no_api_key_field(tmp_path: Path) -> None:
 
     assert set(data.keys()) == {"grants", "user_id_cache"}
     for grant in data["grants"]:
-        assert set(grant.keys()) == {"profile", "project", "user_id", "permission", "expires_at", "key_fingerprint"}
+        assert set(grant.keys()) == {"profile", "project", "user_id", "permission", "expires_at"}
 
     for forbidden in ("api_key", "apiKey", "credential", "op://"):
         assert forbidden not in raw
@@ -101,3 +101,32 @@ def test_save_state_no_leftover_tmp_file(tmp_path: Path) -> None:
 
     tmp_path_candidates = list(tmp_path.glob("*.tmp"))
     assert tmp_path_candidates == []
+
+
+def test_old_state_with_key_fingerprint_is_loaded_and_field_is_dropped_on_save(tmp_path: Path) -> None:
+    """テストケース 25: key_fingerprint がある古い state.json を読め、保存し直すと書かれない。"""
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "grants": [
+                    {
+                        "profile": "p",
+                        "project": "P1",
+                        "user_id": 100,
+                        "permission": "read",
+                        "expires_at": None,
+                        "key_fingerprint": "0" * 64,
+                    }
+                ],
+                "user_id_cache": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = load_state(path)
+    save_state(path, state)
+
+    assert state.grants == [Grant(profile="p", project="P1", user_id=100, permission="read", expires_at=None)]
+    assert "key_fingerprint" not in path.read_text(encoding="utf-8")

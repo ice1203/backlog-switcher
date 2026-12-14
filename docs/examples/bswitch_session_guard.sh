@@ -10,7 +10,6 @@ INPUT=$(cat)
 # 目的: 別ターミナルで別プロファイルへswitch済みのまま作業を続け、
 # 無関係な顧客のプロジェクトへ書き込んでしまう事故を、作業開始前に気づかせる。
 # SessionStartはツール実行をブロックできないため本スクリプトは注意喚起に留まる。
-# キー不整合の強制ブロックはPreToolUseのbswitch_key_guard.shが担う。
 # ─────────────────────────────────────────────────────────────────────
 
 BSWITCH="$HOME/.local/bin/bswitch"
@@ -27,26 +26,15 @@ echo "$CHECK_JSON" | jq -e 'type == "array"' >/dev/null 2>&1 || exit 0
 
 GRANT_COUNT=$(echo "$CHECK_JSON" | jq 'length')
 
-if [[ "$GRANT_COUNT" == "0" ]]; then
-  # 付与0件かつキーも無い状態は正常（Backlogを使っていない）。
-  # Backlogと無関係な作業のノイズになるため何も出力しない。
-  if [[ -n "${BACKLOG_API_KEY:-}" ]]; then
-    cat <<'EOF'
-【bswitch: 警告】
-BACKLOG_API_KEY が設定されていますが、付与記録（state.json）は0件です。
-解除済みプロファイルのキーが残留している可能性が高く、Backlogアクセスは権限エラーになります。
-Backlog操作が必要な場合は、ユーザーに「bswitch switch <profile> の実行」を依頼してください。
-権限のある別のプロジェクトやキーで勝手に再試行してはいけません。
-EOF
-  fi
-  exit 0
-fi
+# 期限内の付与が0件なら Backlog を使っていない状態。
+# Backlogと無関係な作業のノイズになるため何も出力しない。
+[[ "$GRANT_COUNT" == "0" ]] && exit 0
 
 # 全プロファイル一覧（bswitch list相当）は注入しない。
 # 毎セッション全プロジェクトキーがコンテキストに載るのを避けるため、
 # 判断に必要な「付与中の分」だけを出す。
 GRANT_LINES=$(echo "$CHECK_JSON" | jq -r \
-  '.[] | "  - profile=\(.profile) project=\(.project) permission=\(.permission) status=\(.status)"')
+  '.[] | "  - profile=\(.profile) project=\(.project) permission=\(.permission)"')
 
 # 個人設定ディレクトリかどうかを機械的に判定してフラグを立てる
 PERSONAL_CONFIG_FLAG=""
@@ -63,7 +51,6 @@ cat <<EOF
 ${PERSONAL_CONFIG_FLAG}
 現在Backlogへ付与中の権限:
 ${GRANT_LINES}
-status の意味: OK=このシェルの BACKLOG_API_KEY は付与記録と一致 / MISMATCH・NOT_SET=不一致 / UNKNOWN=判定不能
 EOF
 
 # 後半はバッククォートや <...> を含む固定文面のため、シェル展開を止めた引用付きheredocで出す。
@@ -90,9 +77,6 @@ Backlogを操作する予定があるかどうかに関わらず、セッショ�
 3. 判定結果を応答の**冒頭**に**1行**で報告する。次の書式をそのまま使うこと
    （絵文字・太字・バッククォートを含める。ユーザーが一目で気づけるようにするため）:
 
-   - status が OK 以外（MISMATCH / NOT_SET / UNKNOWN）※プロジェクト対応の判定より優先して表示する
-     🚨 **bswitch: キー不整合 (<status>)** — BACKLOG_API_KEY が `<project>` (<permission>) の付与記録と一致しません。`bswitch switch <profile>` を再実行してください
-
    - プロジェクトが対応しない
      🚨 **bswitch: プロジェクト不一致** — この作業ディレクトリ（`<推定した案件>`）は付与中の Backlog プロジェクト `<project>` と対応しません。`bswitch switch <profile>` を実行してください
 
@@ -102,7 +86,7 @@ Backlogを操作する予定があるかどうかに関わらず、セッショ�
    - 対応を判断できない
      ❓ **bswitch: 判断不能** — 作業ディレクトリが Backlog プロジェクト `<project>` (<permission>) に対応するか判断できません。Backlog 操作前にプロジェクトを確認してください
 
-   - 対応する かつ status=OK
+   - 対応する
      ✅ **bswitch** — 作業ディレクトリは Backlog プロジェクト `<project>` (<permission>) と対応しています
 
 このセッション中は継続して次を守ること:

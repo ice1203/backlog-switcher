@@ -2,14 +2,12 @@
 /**
  * bswitch-statusline.js
  *
- * bswitch check の結果をステータスライン向けの文字列として stdout に出力する。
+ * bswitch check の結果（期限内の付与）をステータスライン向けの文字列として stdout に出力する。
  * Claude Code の statusline.js や tmux / starship などから呼び出して使う。
  *
  * 出力例:
- *   🔀 myproject(write)     ... OK: プロファイル名と権限
- *   🔀 キー不一致           ... MISMATCH: 環境変数のキーが期待値と異なる
- *   🔀 NOT_SET              ... NOT_SET: BACKLOG_API_KEY 未設定
- *   (何も出力しない)         ... grants なし、または bswitch 未インストール
+ *   🔀 myproject(write)     ... 付与中のプロファイル名と権限
+ *   (何も出力しない)         ... 期限内の付与なし、または bswitch 未インストール
  *
  * 前提:
  *   - bswitch がインストールされていること
@@ -50,14 +48,7 @@ const runCheck = (bswitchPath) => {
   }
 };
 
-const formatStatus = (results) => {
-  return results.map((r) => {
-    if (r.status === 'MISMATCH') return 'キー不一致';
-    if (r.status === 'NOT_SET')  return 'NOT_SET';
-    if (r.status === 'UNKNOWN')  return 'UNKNOWN';
-    return `${r.profile}(${r.permission})`;
-  });
-};
+const formatStatus = (results) => results.map((r) => `${r.profile}(${r.permission})`);
 
 const main = () => {
   const bswitchPath = findBswitch();

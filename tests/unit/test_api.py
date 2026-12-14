@@ -13,14 +13,31 @@ import pytest
 from bswitch.api import BacklogApiError, BacklogClient
 from bswitch.api import PermissionError as ApiPermissionError
 
-#: テスト専用のダミーAPIキー（実キーではない）。
-API_KEY = "unit-test-dummy-master-key"
+#: テスト専用のダミーのアクセストークン（実トークンではない）。
+ACCESS_TOKEN = "unit-test-dummy-access-token"
+
+
+class FakeAuth:
+    """MasterAuth のフェイク。renew の呼び出しを記録し、renewed_token を返す。"""
+
+    def __init__(self, token: str = ACCESS_TOKEN, renewed_token: str = "renewed-token") -> None:
+        self.token = token
+        self.renewed_token = renewed_token
+        self.renew_calls: list[str] = []
+
+    def access_token(self) -> str:
+        return self.token
+
+    def renew(self, rejected_token: str) -> str:
+        self.renew_calls.append(rejected_token)
+        self.token = self.renewed_token
+        return self.token
 
 
 def _client_with_handler(
-    handler: Callable[[httpx.Request], httpx.Response], *, api_key: str = API_KEY
+    handler: Callable[[httpx.Request], httpx.Response], *, auth: FakeAuth | None = None
 ) -> BacklogClient:
-    client = BacklogClient("example.backlog.com", api_key)
+    client = BacklogClient("example.backlog.com", auth or FakeAuth())
     # 実HTTP通信を発生させないよう、内部の httpx.Client を MockTransport 版に差し替える。
     client._client = httpx.Client(  # noqa: SLF001 - テスト用の意図的な差し替え
         transport=httpx.MockTransport(handler),
@@ -29,18 +46,7 @@ def _client_with_handler(
     return client
 
 
-def test_all_requests_include_apikey_query_param() -> None:
-    seen_params: list[dict[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_params.append(dict(request.url.params))
-        if request.url.path == "/api/v2/users":
-            return httpx.Response(200, json=[])
-        if request.url.path.endswith("/administrators"):
-            return httpx.Response(200, json=[])
-        return httpx.Response(200, json=[] if request.method == "GET" else {"id": 1})
-
-    client = _client_with_handler(handler)
+def _call_all_endpoints(client: BacklogClient) -> None:
     client.add_project_user("PROJ", 1)
     client.delete_project_user("PROJ", 1)
     client.get_project_users("PROJ")
@@ -49,8 +55,65 @@ def test_all_requests_include_apikey_query_param() -> None:
     client.get_project_administrators("PROJ")
     client.get_users()
 
-    assert len(seen_params) == 7
-    assert all(params.get("apiKey") == API_KEY for params in seen_params)
+
+def _ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=[] if request.method == "GET" else {"id": 1})
+
+
+def test_all_requests_use_bearer_token_without_apikey_param() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _ok(request)
+
+    _call_all_endpoints(_client_with_handler(handler))
+
+    assert len(seen) == 7
+    assert all(r.headers.get("Authorization") == f"Bearer {ACCESS_TOKEN}" for r in seen)
+    assert all("apiKey" not in r.url.params for r in seen)
+
+
+def test_401_renews_token_once_and_retries() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["Authorization"])
+        if request.headers["Authorization"] == f"Bearer {ACCESS_TOKEN}":
+            return httpx.Response(401, json={"errors": [{"message": "Authentication failure", "code": 11}]})
+        return _ok(request)
+
+    auth = FakeAuth()
+    result = _client_with_handler(handler, auth=auth).add_project_user("PROJ", 1)
+
+    assert result == {"id": 1}
+    assert auth.renew_calls == [ACCESS_TOKEN]
+    assert seen == [f"Bearer {ACCESS_TOKEN}", "Bearer renewed-token"]
+
+
+def test_401_after_renew_raises_without_second_renew() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"errors": [{"message": "Authentication failure", "code": 11}]})
+
+    auth = FakeAuth()
+    with pytest.raises(BacklogApiError):
+        _client_with_handler(handler, auth=auth).get_users()
+
+    assert auth.renew_calls == [ACCESS_TOKEN]
+
+
+def test_401_on_delete_is_not_ignored_and_retried() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers["Authorization"])
+        if len(calls) == 1:
+            return httpx.Response(401, json={"errors": [{"message": "Authentication failure", "code": 11}]})
+        return httpx.Response(200, json={"id": 1})
+
+    auth = FakeAuth()
+    assert _client_with_handler(handler, auth=auth).delete_project_user("PROJ", 1) == {"id": 1}
+    assert auth.renew_calls == [ACCESS_TOKEN]
 
 
 def test_add_project_user_success() -> None:
@@ -59,7 +122,7 @@ def test_add_project_user_success() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         captured["method"] = request.method
         captured["path"] = request.url.path
-        captured["params"] = dict(request.url.params)
+        captured["body"] = request.content.decode()
         return httpx.Response(200, json={"id": 42})
 
     client = _client_with_handler(handler)
@@ -67,7 +130,7 @@ def test_add_project_user_success() -> None:
 
     assert captured["method"] == "POST"
     assert captured["path"] == "/api/v2/projects/PROJ/users"
-    assert captured["params"]["apiKey"] == API_KEY  # type: ignore[index]
+    assert captured["body"] == "userId=42"
     assert result == {"id": 42}
 
 
@@ -188,7 +251,7 @@ def test_add_project_administrator_other_error_raises_backlogapierror() -> None:
         client.add_project_administrator("PROJ", 200)
 
     assert excinfo.value.code == 6
-    assert API_KEY not in str(excinfo.value)
+    assert ACCESS_TOKEN not in str(excinfo.value)
 
 
 def test_delete_project_administrator_ignores_error_for_idempotency() -> None:
@@ -276,14 +339,14 @@ def test_add_project_user_permission_error_raises_permission_error() -> None:
         client.add_project_user("PROJ", 1)
 
 
-def test_error_message_never_contains_api_key() -> None:
-    """例外メッセージ・__repr__のいずれにもAPIキーの値が含まれないこと。"""
+def test_error_message_never_contains_access_token() -> None:
+    """例外メッセージ・__repr__のいずれにもアクセストークンの値が含まれないこと。"""
     secret_marker = "super-secret-marker-value-zzz"
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="internal server error")
 
-    client = _client_with_handler(handler, api_key=secret_marker)
+    client = _client_with_handler(handler, auth=FakeAuth(token=secret_marker))
 
     with pytest.raises(BacklogApiError) as excinfo:
         client.get_users()

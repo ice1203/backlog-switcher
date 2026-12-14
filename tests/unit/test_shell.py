@@ -36,26 +36,11 @@ def test_shell_init_unsupported_shell_raises_valueerror() -> None:
         shell.shell_init("bash")
 
 
-def test_make_export_lines_single_project() -> None:
-    """テストケース7: BACKLOG_API_KEY を unset し、BSWITCH_MCP_URL を export する。"""
-    lines = shell.make_export_lines("test-space.backlog.com", "MY_PROJECT", MCP_URL)
+def test_make_export_lines_exports_only_mcp_url_and_unsets_api_key() -> None:
+    """テストケース 24: BACKLOG_API_KEY を unset し、BSWITCH_MCP_URL だけを export する。"""
+    lines = shell.make_export_lines(MCP_URL)
 
-    assert lines == [
-        "unset BACKLOG_API_KEY",
-        "export BACKLOG_SPACE=test-space.backlog.com",
-        "export BACKLOG_DOMAIN=test-space.backlog.com",
-        "export BACKLOG_PROJECT=MY_PROJECT",
-        f"export BSWITCH_MCP_URL={MCP_URL}",
-    ]
-
-
-def test_make_export_lines_project_none_unsets_backlog_project() -> None:
-    lines = shell.make_export_lines("test-space.backlog.com", None, MCP_URL)
-
-    assert "unset BACKLOG_PROJECT" in lines
-    assert not any(line.startswith("export BACKLOG_PROJECT") for line in lines)
-    # 空文字での代替も不可（docs/design.md「--multi の仕様」）: unset行以外にBACKLOG_PROJECTへの言及がないこと。
-    assert sum(1 for line in lines if "BACKLOG_PROJECT" in line) == 1
+    assert lines == ["unset BACKLOG_API_KEY", f"export BSWITCH_MCP_URL={MCP_URL}"]
 
 
 @pytest.mark.parametrize(
@@ -63,16 +48,14 @@ def test_make_export_lines_project_none_unsets_backlog_project() -> None:
     ["http://localhost:3333/mcp?a=1&b=2;$(touch x)`id`", "http://localhost:3333/it's mcp"],
 )
 def test_make_export_lines_mcp_url_with_shell_special_characters(mcp_url: str) -> None:
-    """テストケース8: mcp_url にシェルの特殊文字があっても、eval すると値がそのまま入る。"""
-    lines = shell.make_export_lines("space.example.com", "PROJ KEY", mcp_url)
+    """mcp_url にシェルの特殊文字があっても、eval すると値がそのまま入る。"""
+    values = _evaluated_exports(shell.make_export_lines(mcp_url))
 
-    values = _evaluated_exports(lines)
-    assert values["BSWITCH_MCP_URL"] == mcp_url
-    assert values["BACKLOG_PROJECT"] == "PROJ KEY"
+    assert values == {"BSWITCH_MCP_URL": mcp_url}
 
 
 def test_make_unset_lines_unsets_all_variables() -> None:
-    """テストケース15: BSWITCH_MCP_URL と BACKLOG_API_KEY を含めて unset する。"""
+    """テストケース 24: v0.1.0 で設定した変数も含めて unset する。"""
     lines = shell.make_unset_lines()
 
     assert lines == ["unset BACKLOG_API_KEY BACKLOG_SPACE BACKLOG_DOMAIN BACKLOG_PROJECT BSWITCH_MCP_URL"]

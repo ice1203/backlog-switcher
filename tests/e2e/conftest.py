@@ -2,19 +2,22 @@
 
 「10. E2Eテスト仕様」および「禁止事項」に従う。特に以下を厳守する:
 
-- **E2Eが操作してよいのは環境変数 `BSWITCH_E2E_SPACE` で指定したスペースの
-  `MY_PROJECT` プロジェクトのみ**。それ以外のスペースへは一切アクセスしない。
+- **E2Eが操作してよいのは環境変数 `BSWITCH_E2E_SPACE` で指定したスペースの、
+  環境変数 `BSWITCH_E2E_PROJECT` で指定したプロジェクトのみ**。それ以外のスペースへは一切アクセスしない。
 - 環境変数 `BSWITCH_E2E=1` が未設定なら全テストをスキップする
   （テストモジュール側で `pytest.mark.skipif` を使う。加えてこのファイルの各フィクスチャでも
   防御的に同じチェックを行い、将来追加されるテストファイルが誤ってフラグを見落としても
   実APIを呼ばないようにする）。
-- 対象スペース・writer/readerのメールアドレスは環境変数
-  （`BSWITCH_E2E_SPACE` / `BSWITCH_E2E_WRITER_EMAIL` / `BSWITCH_E2E_READER_EMAIL`、
-  いずれもデフォルトなし・必須）から取得する。実スペース名・実メールアドレスをコードに
+- 対象スペース・writer/readerのメールアドレス・bswitch 用の開発アプリの 1Password の参照は環境変数
+  （`BSWITCH_E2E_SPACE` / `BSWITCH_E2E_PROJECT` / `BSWITCH_E2E_WRITER_EMAIL` / `BSWITCH_E2E_READER_EMAIL` /
+  `BSWITCH_E2E_OAUTH_CLIENT_ID_REF` / `BSWITCH_E2E_OAUTH_CLIENT_SECRET_REF`、
+  いずれもデフォルトなし・必須）から取得する。実スペース名・実プロジェクト名・実メールアドレスをコードに
   ハードコードしないため。未設定時は `pytest.fail` で即座に停止する。
+- マスターのトークンは、bswitch 本体と同じくキーチェーンから読む。実行前に、対象スペースの config で
+  `bswitch status` を実行してブラウザでマスターの認可をしておく（E2E はブラウザを開かない）。
 - 対象スペースが `BSWITCH_E2E_SPACE` の値と一致しなければ **即失敗**（スキップではなく
   `pytest.fail`）させる。
-- APIキーはログ・ファイル・テストコードに一切書き出さない。
+- トークン・シークレットはログ・ファイル・テストコードに一切書き出さない。
 - テスト用configは環境変数から組み立てた内容を毎回 `$TMPDIR/bswitch-e2e-config` に書き出して使う。
 """
 
@@ -29,10 +32,11 @@ from pathlib import Path
 import pytest
 
 from bswitch.api import BacklogClient
+from bswitch.auth import MasterAuth, token_lock_path
 from bswitch.config import Config, load_config
 
-#: E2Eが操作してよい唯一のプロジェクト。
-ALLOWED_PROJECT = "MY_PROJECT"
+#: E2Eが操作してよい唯一のプロジェクトのキーを渡す環境変数。
+ENV_E2E_PROJECT = "BSWITCH_E2E_PROJECT"
 
 
 def e2e_enabled() -> bool:
@@ -56,35 +60,46 @@ def _required_env(name: str) -> str:
     if not value:
         pytest.fail(
             f"環境変数 '{name}' が設定されていません（E2Eの前提条件）。"
-            "BSWITCH_E2E_SPACE / BSWITCH_E2E_WRITER_EMAIL / BSWITCH_E2E_READER_EMAIL を"
+            "BSWITCH_E2E_SPACE / BSWITCH_E2E_PROJECT / BSWITCH_E2E_WRITER_EMAIL / BSWITCH_E2E_READER_EMAIL / "
+            "BSWITCH_E2E_OAUTH_CLIENT_ID_REF / BSWITCH_E2E_OAUTH_CLIENT_SECRET_REF を"
             "すべて設定してから実行してください。",
             pytrace=False,
         )
     return value
 
 
+def allowed_project() -> str:
+    """E2Eが操作してよい唯一のプロジェクトのキー（`BSWITCH_E2E_PROJECT`、デフォルトなし・必須）。"""
+    return _required_env(ENV_E2E_PROJECT)
+
+
 def _build_e2e_config_content(space: str, writer_email: str, reader_email: str) -> str:
     """E2Eテスト用configの内容を組み立てる。
 
-    space・writer_user・reader_userは環境変数から注入する
-    （実スペース名・実メールアドレスをコードにハードコードしないため）。
+    space・プロジェクト・writer_user・reader_user・開発アプリの参照は環境変数から注入する
+    （実スペース名・実プロジェクト名・実メールアドレスをコードにハードコードしないため）。
     """
+    client_id_ref = _required_env("BSWITCH_E2E_OAUTH_CLIENT_ID_REF")
+    client_secret_ref = _required_env("BSWITCH_E2E_OAUTH_CLIENT_SECRET_REF")
+    project = allowed_project()
     return f"""\
 [default]
 space = {space}
 writer_user = {writer_email}
 reader_user = {reader_email}
+oauth_client_id_ref = {client_id_ref}
+oauth_client_secret_ref = {client_secret_ref}
 
 [profile test-read]
-project = MY_PROJECT
+project = {project}
 permission = read
 
 [profile test-write]
-project = MY_PROJECT
+project = {project}
 permission = write
 
 [profile test-admin]
-project = MY_PROJECT
+project = {project}
 permission = admin
 """
 
@@ -130,7 +145,7 @@ def e2e_config(e2e_config_path: Path, e2e_space: str) -> Config:
     """テスト用configを読み込み、対象スペース・対象プロジェクトの安全チェックを行う。
 
     - space が `e2e_space`（`BSWITCH_E2E_SPACE`）と一致しなければ即失敗（`pytest.fail`）させる。
-    - 定義済み全プロファイルの project が `MY_PROJECT` 以外を指していないか確認する
+    - 定義済み全プロファイルの project が `BSWITCH_E2E_PROJECT` 以外を指していないか確認する
       （config定義外のプロジェクトを誤って操作しないための安全装置）。
     """
     _guard_e2e_enabled()
@@ -143,66 +158,28 @@ def e2e_config(e2e_config_path: Path, e2e_space: str) -> Config:
             pytrace=False,
         )
     for profile in config.profiles.values():
-        if profile.project != ALLOWED_PROJECT:
+        if profile.project != allowed_project():
             pytest.fail(
-                f"E2Eが操作してよいのは '{ALLOWED_PROJECT}' のみです"
+                f"E2Eが操作してよいのは '{allowed_project()}' のみです"
                 f"（プロファイル '{profile.name}' が '{profile.project}' を参照しています）。",
                 pytrace=False,
             )
     return config
 
 
-class _RedactedSecret:
-    """秘密値をラップし、pytestの失敗トレースバック（引数一覧のrepr表示）に生値が
-    出力されないようにするための小さなラッパー。
-
-    `master_api_key` をテスト関数の引数として直接受け取っていたテストが失敗すると、
-    pytestのデフォルトlong形式トレースバックが失敗フレームの引数値をそのまま
-    `repr()` して出力し、APIキーの生値がツール出力に露出するおそれがある。
-    この防止のため、秘密値を保持するフィクスチャは常にこのラッパー経由で受け渡す
-    （実値が必要な箇所でのみ明示的に `.reveal()` する）。
-    """
-
-    __slots__ = ("_value",)
-
-    def __init__(self, value: str) -> None:
-        self._value = value
-
-    def reveal(self) -> str:
-        return self._value
-
-    def __repr__(self) -> str:
-        return "<redacted>"
-
-    def __str__(self) -> str:
-        return "<redacted>"
+def _master_auth(config: Config) -> MasterAuth:
+    """キーチェーンのマスターのトークンを使う認証（E2E はブラウザを開かない）。"""
+    return MasterAuth(config.default, lock_path=token_lock_path(config.default.space), interactive=False)
 
 
 @pytest.fixture(scope="session")
-def master_api_key() -> _RedactedSecret:
-    """マスターユーザーのAPIキー（`BSWITCH_MASTER_API_KEY` からのみ読む）。
+def master_client(e2e_config: Config) -> Iterator[BacklogClient]:
+    """マスターのトークンで呼び出す BacklogClient（`BSWITCH_E2E_SPACE` で指定したスペース専用）。
 
-    トレースバック露出防止のため `_RedactedSecret` でラップして返す。
-    このフィクスチャを直接requestするテスト関数を新設する場合は、
-    生値が必要になっても `.reveal()` をテスト関数内のローカル変数に一時保持するだけに留め、
-    テスト関数の**引数**としては絶対に生の `str` を要求しないこと。
+    `BacklogClient` / `MasterAuth` の repr はトークンを含めないため、
+    このフィクスチャ自体はテスト関数の引数として直接requestしてよい。
     """
-    _guard_e2e_enabled()
-    key = os.environ.get("BSWITCH_MASTER_API_KEY")
-    if not key:
-        pytest.fail("BSWITCH_MASTER_API_KEY が設定されていません（E2Eの前提条件）", pytrace=False)
-    return _RedactedSecret(key)
-
-
-@pytest.fixture(scope="session")
-def master_client(e2e_config: Config, master_api_key: _RedactedSecret) -> Iterator[BacklogClient]:
-    """マスターAPIキーで初期化した BacklogClient（`BSWITCH_E2E_SPACE` で指定したスペース専用）。
-
-    `BacklogClient.__repr__` はキーを含めない安全な実装になっている
-    （`src/bswitch/api.py` 参照）ため、このフィクスチャ自体はテスト関数の引数として
-    直接requestしてよい。
-    """
-    with BacklogClient(e2e_config.default.space, master_api_key.reveal()) as client:
+    with BacklogClient(e2e_config.default.space, _master_auth(e2e_config)) as client:
         yield client
 
 
@@ -236,9 +213,6 @@ def _cleanup_after_session(e2e_config_path: Path, e2e_space: str) -> Iterator[No
         return
     if config.default.space != e2e_space:
         return
-    key = os.environ.get("BSWITCH_MASTER_API_KEY")
-    if not key:
-        return
 
     from bswitch import switcher
     from bswitch.state import load_state, save_state
@@ -246,7 +220,7 @@ def _cleanup_after_session(e2e_config_path: Path, e2e_space: str) -> Iterator[No
     all_profiles = list(config.profiles.values())
     state = load_state(config.state_path)
     try:
-        with BacklogClient(config.default.space, key) as client:
+        with BacklogClient(config.default.space, _master_auth(config)) as client:
             switcher.release(config.default, all_profiles, client, state)
     except Exception:
         # 後片付け自体の失敗はテスト結果に影響させない（best-effort）。

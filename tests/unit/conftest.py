@@ -6,12 +6,60 @@ Backlog API呼び出しは本ファイルで定義する `FakeBacklogClient` に
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import keyring
+import keyring.backend
+import keyring.errors
 import pytest
 
 from bswitch.models import DefaultConfig, State
+
+
+class MemoryKeyring(keyring.backend.KeyringBackend):
+    """実際のキーチェーンの代わりに、メモリ上の dict に保存する keyring のバックエンド。"""
+
+    priority = 1  # type: ignore[assignment]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.items.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.items[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        if (service, username) not in self.items:
+            raise keyring.errors.PasswordDeleteError("not found")
+        del self.items[(service, username)]
+
+
+class LockedKeyring(MemoryKeyring):
+    """ロック中・アクセスの拒否を模したバックエンド。すべての操作でキーチェーンの例外を送出する。"""
+
+    def get_password(self, service: str, username: str) -> str | None:
+        raise keyring.errors.KeyringLocked("backend-detail-should-not-leak")
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        raise keyring.errors.PasswordSetError("backend-detail-should-not-leak")
+
+    def delete_password(self, service: str, username: str) -> None:
+        raise keyring.errors.KeyringLocked("backend-detail-should-not-leak")
+
+
+@pytest.fixture(autouse=True)
+def memory_keyring() -> Iterator[MemoryKeyring]:
+    """単体テストが実際のキーチェーンを読み書きしないよう、すべてのテストでメモリ上の keyring に差し替える。"""
+    original = keyring.get_keyring()
+    backend = MemoryKeyring()
+    keyring.set_keyring(backend)
+    yield backend
+    keyring.set_keyring(original)
 
 
 @dataclass

@@ -14,7 +14,7 @@ Claude Code は `/mcp` の認証で開く URL を、このコマンドの引数�
   - それ以外の URL は `open <URL>` で既定のブラウザに渡す。
   - config が読めないときは振り分けの対象を判定できないため、どの URL も開かない。
 
-Backlog API は呼ばない（`BSWITCH_MASTER_API_KEY` も読まない）。
+Backlog API は呼ばない（マスターのトークンも使わない）。
 """
 
 from __future__ import annotations
