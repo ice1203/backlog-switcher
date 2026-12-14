@@ -39,6 +39,19 @@ class MemoryKeyring(keyring.backend.KeyringBackend):
         del self.items[(service, username)]
 
 
+class LockedKeyring(MemoryKeyring):
+    """ロック中・アクセスの拒否を模したバックエンド。すべての操作でキーチェーンの例外を送出する。"""
+
+    def get_password(self, service: str, username: str) -> str | None:
+        raise keyring.errors.KeyringLocked("backend-detail-should-not-leak")
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        raise keyring.errors.PasswordSetError("backend-detail-should-not-leak")
+
+    def delete_password(self, service: str, username: str) -> None:
+        raise keyring.errors.KeyringLocked("backend-detail-should-not-leak")
+
+
 @pytest.fixture(autouse=True)
 def memory_keyring() -> Iterator[MemoryKeyring]:
     """単体テストが実際のキーチェーンを読み書きしないよう、すべてのテストでメモリ上の keyring に差し替える。"""

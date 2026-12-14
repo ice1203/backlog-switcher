@@ -2,6 +2,9 @@
 
 サービス名 `bswitch`、アカウント名 `<space>` の項目に、アクセストークン・リフレッシュトークン・
 アクセストークンの期限を JSON で1件保存する。トークンは config・state.json・環境変数・標準出力に書かない。
+
+キーチェーンの失敗 (ロック中・アクセスの拒否・バックエンドがない) は、値を含まない固定文言の
+`TokenStoreError` にして送出する (cli 層が「エラー: <メッセージ>」で終了する)。
 """
 
 from __future__ import annotations
@@ -14,6 +17,13 @@ import keyring.errors
 
 #: キーチェーンの項目のサービス名。
 SERVICE_NAME = "bswitch"
+
+#: キーチェーンを使えないときの案内。
+_KEYCHAIN_HINT = "キーチェーンのロックの解除と、bswitch へのアクセスの許可を確認してください"
+
+
+class TokenStoreError(Exception):
+    """キーチェーンの読み書きに失敗したときの例外。トークンの値・キーチェーンの応答は含めない。"""
 
 
 @dataclass(frozen=True)
@@ -28,7 +38,10 @@ class Tokens:
 
 def load_tokens(space: str) -> Tokens | None:
     """保存したトークンを読む。項目がない・壊れているときは None (トークンなし) を返す。"""
-    raw = keyring.get_password(SERVICE_NAME, space)
+    try:
+        raw = keyring.get_password(SERVICE_NAME, space)
+    except keyring.errors.KeyringError as exc:
+        raise TokenStoreError(f"キーチェーンからマスターのトークンを読めませんでした。{_KEYCHAIN_HINT}") from exc
     if raw is None:
         return None
     try:
@@ -51,7 +64,10 @@ def save_tokens(space: str, tokens: Tokens) -> None:
         "refresh_token": tokens.refresh_token,
         "expires_at": tokens.expires_at,
     }
-    keyring.set_password(SERVICE_NAME, space, json.dumps(data))
+    try:
+        keyring.set_password(SERVICE_NAME, space, json.dumps(data))
+    except keyring.errors.KeyringError as exc:
+        raise TokenStoreError(f"マスターのトークンをキーチェーンに保存できませんでした。{_KEYCHAIN_HINT}") from exc
 
 
 def delete_tokens(space: str) -> None:
@@ -60,3 +76,5 @@ def delete_tokens(space: str) -> None:
         keyring.delete_password(SERVICE_NAME, space)
     except keyring.errors.PasswordDeleteError:
         pass
+    except keyring.errors.KeyringError as exc:
+        raise TokenStoreError(f"キーチェーンからマスターのトークンを削除できませんでした。{_KEYCHAIN_HINT}") from exc

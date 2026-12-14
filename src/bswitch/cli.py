@@ -26,20 +26,19 @@ import httpx
 
 from bswitch import shell, switcher, token_store, ui
 from bswitch.api import BacklogApiError, BacklogClient
-from bswitch.auth import AuthError, MasterAuth
+from bswitch.auth import AuthError, MasterAuth, file_lock, token_lock_path
 from bswitch.config import Config, ConfigError, load_config
 from bswitch.models import Profile, State
 from bswitch.state import load_state, save_state
 from bswitch.switcher import SwitcherError
-
-#: マスターのトークンの更新を排他にするロックファイルの名前（configと同じディレクトリに置く）。
-TOKEN_LOCK_FILENAME = "token.lock"
+from bswitch.token_store import TokenStoreError
 
 #: cli層で一律に捕捉し「エラー: <message>」として終了するアプリケーションレベルの例外群。
 #: いずれもトークン・シークレットの値を含まないことをそれぞれのモジュールで確認済み。
 _APP_ERRORS: tuple[type[Exception], ...] = (
     ConfigError,
     AuthError,
+    TokenStoreError,
     BacklogApiError,
     SwitcherError,
     ValueError,
@@ -250,8 +249,16 @@ def main() -> None:
         _handle_restore(config)
         return
 
+    lock_path = token_lock_path(config.default.space)
+
     if args.command == "logout":
-        token_store.delete_tokens(config.default.space)
+        try:
+            # 更新中のほかのプロセスが、削除したトークンを保存し直さないよう、更新と同じロックの中で消す。
+            with file_lock(lock_path):
+                token_store.delete_tokens(config.default.space)
+        except _APP_ERRORS as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            sys.exit(1)
         print(f"{config.default.space} のマスターのトークンをキーチェーンから削除しました", file=sys.stderr)
         return
 
@@ -259,7 +266,7 @@ def main() -> None:
     # トークンは API を呼ぶときに初めて読む（期限切れの付与がない enforce などはトークンに触れない）。
     auth = MasterAuth(
         config.default,
-        lock_path=config.path.parent / TOKEN_LOCK_FILENAME,
+        lock_path=lock_path,
         interactive=args.command != "enforce",
     )
 

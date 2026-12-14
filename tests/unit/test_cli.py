@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from bswitch import cli
+from bswitch import auth, cli
 from bswitch.models import Grant, State
 from bswitch.state import load_state, save_state
 
-from .conftest import FakeBacklogClient
+from .conftest import FakeBacklogClient, LockedKeyring
 
 MASTER_KEY_ENV = "BSWITCH_MASTER_API_KEY"
 MCP_URL_LINE = "export BSWITCH_MCP_URL=http://localhost:3333/mcp"
@@ -51,6 +51,8 @@ def _common_env(monkeypatch: pytest.MonkeyPatch, config_path: Path) -> None:
     monkeypatch.setenv("BSWITCH_CONFIG", str(config_path))
     # bswitch は BSWITCH_MASTER_API_KEY を読まない。設定されていない環境で動くことを前提にする。
     monkeypatch.delenv(MASTER_KEY_ENV, raising=False)
+    # トークンのロックファイルを実際の ~/.config に作らない。
+    monkeypatch.setattr(auth, "TOKEN_LOCK_DIR", config_path.parent / "locks")
 
 
 class RecordingAuth:
@@ -483,7 +485,7 @@ def test_commands_work_the_same_with_or_without_master_api_key(
     assert all(o.err.count("BSWITCH_MASTER_API_KEY") == 0 for o in outputs)
     assert all(args[0] == "test-space.backlog.com" and isinstance(args[1], RecordingAuth) for args in clients)
     assert all(a.interactive for a in recording_auth.instances)
-    assert recording_auth.instances[0].lock_path.parent == Path(cli.load_config().path).parent
+    assert recording_auth.instances[0].lock_path == auth.TOKEN_LOCK_DIR / "token-test-space.backlog.com.lock"
 
 
 def test_enforce_without_expired_grants_does_not_read_token(
@@ -578,3 +580,50 @@ def test_logout_deletes_saved_tokens_and_is_idempotent(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "削除しました" in captured.err
+
+
+def test_logout_deletes_tokens_inside_the_token_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """logout の削除は、トークンの更新と同じスペースごとのロックの中で行う。"""
+    from contextlib import contextmanager
+
+    from bswitch import token_store
+
+    events: list[object] = []
+
+    @contextmanager
+    def recording_lock(path: Path):  # type: ignore[no-untyped-def]
+        events.append(("lock", path))
+        yield
+        events.append("unlock")
+
+    real_delete = token_store.delete_tokens
+    monkeypatch.setattr(cli, "file_lock", recording_lock)
+    monkeypatch.setattr(token_store, "delete_tokens", lambda space: (events.append("delete"), real_delete(space)))
+    monkeypatch.setattr(sys, "argv", ["bswitch", "logout"])
+
+    cli.main()
+
+    assert events == [("lock", auth.TOKEN_LOCK_DIR / "token-test-space.backlog.com.lock"), "delete", "unlock"]
+
+
+@pytest.mark.parametrize("command", ["logout", "enforce"])
+def test_keychain_error_exits_1_with_message_not_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_path: Path, command: str
+) -> None:
+    """キーチェーンのロック中・アクセスの拒否は「エラー: <メッセージ>」で exit 1 にする。"""
+    import keyring
+
+    past = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+    _save_grant(config_path, past)
+    keyring.set_keyring(LockedKeyring())
+    monkeypatch.setattr(sys, "argv", ["bswitch", command])
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("エラー: ")
+    assert "キーチェーン" in captured.err
+    assert "backend-detail-should-not-leak" not in captured.err

@@ -29,7 +29,7 @@ Grantedの `assume` と同じ手触りで「必要なプロジェクトに・必
 - bswitch はコマンドの実行中だけ `127.0.0.1:<oauth_callback_port>` でコールバックサーバーを立て、認可コードを受け取る
 - 認可 URL とトークンエンドポイントへの POST は RFC 6749 4.1 / 6 に沿って組み立て、`state` は `secrets.token_urlsafe(32)` で作る
 - 開発アプリのクライアント ID / シークレットは config に 1Password の参照（`op://`）で書き、認可・更新のときだけ `op read` で読む
-- トークンの読み込み〜更新〜保存は、config と同じディレクトリの `token.lock` で排他にする
+- トークンの読み込み〜更新〜保存と `logout` の削除は、スペースごとのロックファイル（`~/.config/backlog-switcher/token-<space>.lock`）で排他にする。キーチェーンの項目はスペース単位のため、`BSWITCH_CONFIG` で別の場所の config を使っても同じロックを使う
 - 定期実行の `enforce` はブラウザでの認可をせず、トークンを更新できなければエラーにする
 
 ## 権限レベル

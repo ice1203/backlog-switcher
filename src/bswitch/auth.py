@@ -6,8 +6,9 @@
 - ブラウザでの認可は、コマンドの実行中だけ `127.0.0.1:<oauth_callback_port>` でコールバックサーバーを立てて受け取る
 - Backlog の OAuth は認可コードグラントだけ (PKCE・スコープなし)。認可 URL とトークンエンドポイントへの POST は
   RFC 6749 4.1 / 6 に沿って組み立て、乱数・URL エンコード・HTTP は標準ライブラリと httpx に任せる
-- トークンの読み込み〜更新〜保存は、ロックファイルで排他にする
-  (定期実行の `enforce` と手動のコマンドが同時に更新して、片方のリフレッシュトークンが無効になるのを防ぐため)
+- トークンの読み込み〜更新〜保存・削除は、スペースごとのロックファイル (`token_lock_path`) で排他にする
+  (定期実行の `enforce` と手動のコマンドが同時に更新して、片方のリフレッシュトークンが無効になるのを防ぐため。
+  キーチェーンの項目はスペース単位で共有されるため、ロックも config の場所によらずスペース単位にする)
 
 トークンとクライアントシークレットの値は、例外のメッセージ・標準出力に含めない。
 """
@@ -15,6 +16,7 @@
 from __future__ import annotations
 
 import fcntl
+import re
 import secrets
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from bswitch import token_store
+from bswitch.config import DEFAULT_CONFIG_PATH
 from bswitch.models import DefaultConfig
 from bswitch.token_store import Tokens
 
@@ -41,6 +44,13 @@ EXPIRY_LEEWAY_SECONDS = 60
 
 #: ブラウザでの認可を待つ秒数。
 CALLBACK_TIMEOUT_SECONDS = 300
+
+#: コールバックサーバーが受け付けた接続から、リクエストを読み終えるまで待つ秒数。
+#: 接続したまま何も送らないクライアントで待ち受けが止まり、認可の待ち時間が効かなくなるのを防ぐ。
+CALLBACK_CONNECTION_TIMEOUT_SECONDS = 5
+
+#: トークンのロックファイルを置くディレクトリ (config の場所によらず固定)。
+TOKEN_LOCK_DIR = DEFAULT_CONFIG_PATH.parent
 
 #: 応答に `expires_in` がないときに使う、アクセストークンの有効期間 (docs/api.md)。
 DEFAULT_EXPIRES_IN_SECONDS = 3600
@@ -77,6 +87,16 @@ def open_in_default_browser(url: str) -> None:
     subprocess.run(["open", url], check=False)
 
 
+def token_lock_path(space: str) -> Path:
+    """スペースのトークンを排他にするロックファイルのパス。ファイル名に使えない文字は `_` にする。"""
+    return TOKEN_LOCK_DIR / f"token-{re.sub(r'[^A-Za-z0-9.-]', '_', space)}.lock"
+
+
+def state_matches(received: str, expected: str) -> bool:
+    """コールバックの state が期待値と一致するか。非 ASCII の文字を含んでいても例外にしない。"""
+    return secrets.compare_digest(received.encode(), expected.encode())
+
+
 @contextmanager
 def file_lock(path: Path) -> Iterator[None]:
     """ロックファイルで排他にする (同じファイルをロックするほかのプロセスは、解除まで待つ)。"""
@@ -102,9 +122,18 @@ class _CallbackServerLike(Protocol):
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
+    #: 受け付けた接続の読み取りの期限 (StreamRequestHandler がソケットに設定する)。
+    timeout = CALLBACK_CONNECTION_TIMEOUT_SECONDS
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler の名前
-        if urlsplit(self.path).path != "/callback":
+        parts = urlsplit(self.path)
+        if parts.path != "/callback":
             self.send_error(404)
+            return
+        # state が一致しない要求 (ほかのページ・プロセスからの要求) は退け、正しいコールバックを待ち続ける。
+        received_state = parse_qs(parts.query).get("state", [""])[0]
+        if not state_matches(received_state, self.server.expected_state):  # type: ignore[attr-defined]
+            self.send_error(400)
             return
         self.server.callback_path = self.path  # type: ignore[attr-defined]
         body = "bswitch: 認可の結果を受け取りました。このタブを閉じてターミナルに戻ってください。".encode()
@@ -120,8 +149,9 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
 
 class _CallbackServer(HTTPServer):
-    def __init__(self, address: tuple[str, int]) -> None:
+    def __init__(self, address: tuple[str, int], expected_state: str) -> None:
         self.callback_path: str | None = None
+        self.expected_state = expected_state
         super().__init__(address, _CallbackHandler)
 
 
@@ -129,16 +159,18 @@ def wait_for_callback(
     port: int,
     timeout: float,
     on_ready: Callable[[], None],
+    expected_state: str,
     *,
-    server_factory: Callable[[tuple[str, int]], _CallbackServerLike] = _CallbackServer,
+    server_factory: Callable[[tuple[str, int], str], _CallbackServerLike] = _CallbackServer,
     clock: Callable[[], float] = time.monotonic,
 ) -> str:
-    """`127.0.0.1:<port>` で待ち受け、`/callback` へのリクエストのパス (クエリを含む) を返す。
+    """`127.0.0.1:<port>` で待ち受け、state が `expected_state` と一致する `/callback` へのリクエストのパス
+    (クエリを含む) を返す。
 
     待ち受けを始めてから `on_ready` を呼ぶ (ブラウザを開く)。サーバーは戻る前に必ず閉じる。
     """
     try:
-        server = server_factory(("127.0.0.1", port))
+        server = server_factory(("127.0.0.1", port), expected_state)
     except OSError as exc:
         raise AuthError(
             f"ポート {port} で認可の結果を待ち受けられません。"
@@ -174,7 +206,7 @@ class MasterAuth:
         now: Callable[[], float] = time.time,
         read_secret: Callable[[str, str], str] = read_op_ref,
         open_url: Callable[[str], None] = open_in_default_browser,
-        wait_for_callback: Callable[[int, float, Callable[[], None]], str] = wait_for_callback,
+        wait_for_callback: Callable[[int, float, Callable[[], None], str], str] = wait_for_callback,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._config = config
@@ -302,9 +334,11 @@ class MasterAuth:
             print("許可しない場合は Ctrl+C で中断してください（拒否しても bswitch には伝わりません）", file=sys.stderr)
             self._open_url(url)
 
-        callback_path = self._wait_for_callback(self._config.oauth_callback_port, CALLBACK_TIMEOUT_SECONDS, on_ready)
+        callback_path = self._wait_for_callback(
+            self._config.oauth_callback_port, CALLBACK_TIMEOUT_SECONDS, on_ready, state
+        )
         params = {key: values[0] for key, values in parse_qs(urlsplit(callback_path).query).items()}
-        if not secrets.compare_digest(params.get("state", ""), state):
+        if not state_matches(params.get("state", ""), state):
             raise AuthError("認可の応答の state が一致しません。もう一度実行してください")
         if "error" in params:
             raise AuthError(f"認可が拒否されました ({params['error']})")

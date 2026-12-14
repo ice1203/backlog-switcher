@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 
 from bswitch.api import BacklogClient
-from bswitch.auth import MasterAuth
+from bswitch.auth import MasterAuth, token_lock_path
 from bswitch.config import Config, load_config
 
 #: E2Eが操作してよい唯一のプロジェクトのキーを渡す環境変数。
@@ -169,7 +169,7 @@ def e2e_config(e2e_config_path: Path, e2e_space: str) -> Config:
 
 def _master_auth(config: Config) -> MasterAuth:
     """キーチェーンのマスターのトークンを使う認証（E2E はブラウザを開かない）。"""
-    return MasterAuth(config.default, lock_path=config.path.parent / "token.lock", interactive=False)
+    return MasterAuth(config.default, lock_path=token_lock_path(config.default.space), interactive=False)
 
 
 @pytest.fixture(scope="session")
