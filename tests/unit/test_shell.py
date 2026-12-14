@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
+import shlex
+
 import pytest
 
 from bswitch import shell
+
+MCP_URL = "http://localhost:3333/mcp"
+
+
+def _evaluated_exports(lines: list[str]) -> dict[str, str]:
+    """export 行を POSIX シェルの字句規則で解釈し、変数名 → 値 の辞書にする。"""
+    values: dict[str, str] = {}
+    for line in lines:
+        words = shlex.split(line)
+        if words[0] == "export":
+            for word in words[1:]:
+                name, value = word.split("=", 1)
+                values[name] = value
+    return values
 
 
 def test_shell_init_zsh_returns_function_definition() -> None:
@@ -20,33 +36,26 @@ def test_shell_init_unsupported_shell_raises_valueerror() -> None:
         shell.shell_init("bash")
 
 
-def test_make_export_lines_single_project_contains_all_four_variables() -> None:
-    lines = shell.make_export_lines("dummy-key-value", "test-space.backlog.com", "MY_PROJECT")
+def test_make_export_lines_exports_only_mcp_url_and_unsets_api_key() -> None:
+    """テストケース 24: BACKLOG_API_KEY を unset し、BSWITCH_MCP_URL だけを export する。"""
+    lines = shell.make_export_lines(MCP_URL)
 
-    assert "export BACKLOG_API_KEY=dummy-key-value" in lines
-    assert "export BACKLOG_SPACE=test-space.backlog.com" in lines
-    assert "export BACKLOG_DOMAIN=test-space.backlog.com" in lines
-    assert "export BACKLOG_PROJECT=MY_PROJECT" in lines
-    assert len(lines) == 4
+    assert lines == ["unset BACKLOG_API_KEY", f"export BSWITCH_MCP_URL={MCP_URL}"]
 
 
-def test_make_export_lines_project_none_unsets_backlog_project() -> None:
-    lines = shell.make_export_lines("dummy-key-value", "test-space.backlog.com", None)
+@pytest.mark.parametrize(
+    "mcp_url",
+    ["http://localhost:3333/mcp?a=1&b=2;$(touch x)`id`", "http://localhost:3333/it's mcp"],
+)
+def test_make_export_lines_mcp_url_with_shell_special_characters(mcp_url: str) -> None:
+    """mcp_url にシェルの特殊文字があっても、eval すると値がそのまま入る。"""
+    values = _evaluated_exports(shell.make_export_lines(mcp_url))
 
-    assert "unset BACKLOG_PROJECT" in lines
-    assert not any(line.startswith("export BACKLOG_PROJECT") for line in lines)
-    # 空文字での代替も不可（docs/design.md「--multi の仕様」）: unset行以外にBACKLOG_PROJECTへの言及がないこと。
-    assert sum(1 for line in lines if "BACKLOG_PROJECT" in line) == 1
-
-
-def test_make_export_lines_quotes_values_with_special_characters() -> None:
-    lines = shell.make_export_lines("value with space", "space.example.com", "PROJ KEY")
-
-    assert "export BACKLOG_API_KEY='value with space'" in lines
-    assert "export BACKLOG_PROJECT='PROJ KEY'" in lines
+    assert values == {"BSWITCH_MCP_URL": mcp_url}
 
 
-def test_make_unset_lines_unsets_all_four_variables() -> None:
+def test_make_unset_lines_unsets_all_variables() -> None:
+    """テストケース 24: v0.1.0 で設定した変数も含めて unset する。"""
     lines = shell.make_unset_lines()
 
-    assert lines == ["unset BACKLOG_API_KEY BACKLOG_SPACE BACKLOG_DOMAIN BACKLOG_PROJECT"]
+    assert lines == ["unset BACKLOG_API_KEY BACKLOG_SPACE BACKLOG_DOMAIN BACKLOG_PROJECT BSWITCH_MCP_URL"]

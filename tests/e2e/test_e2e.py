@@ -1,4 +1,6 @@
-"""bswitch 実機E2Eテスト（`BSWITCH_E2E_SPACE` で指定したスペースの MY_PROJECT のみ対象）。
+"""bswitch 実機E2Eテスト。
+
+対象は `BSWITCH_E2E_SPACE` で指定したスペースの、`BSWITCH_E2E_PROJECT` で指定したプロジェクトのみ。
 
 以下の8項目を、この順序で直列実行する:
 
@@ -17,13 +19,10 @@
     stdout（evalされるexport/unset行）とstderr（メッセージ）の分離を確認する。
 
 安全のための注意:
-  - APIキーはテストコード・出力に一切埋め込まない。CLI呼び出しのstdout/stderrは、
-    値そのものではなく「export/unsetされている変数名」だけを検査する
-    （失敗時にpytestが差分をダンプしてもキーの値が露出しないようにするため）。
-  - マスターAPIキーはテスト関数の**引数**としては絶対に受け取らない
-    （`master_api_key` フィクスチャは `_RedactedSecret` でラップ済みだが、
-    生の文字列を直接引数にすると失敗時のpytestトレースバックへ値が出力されるリスクがあるため、
-    CLIサブプロセス呼び出しは常に `os.environ` を素通しする形にしている）。
+  - トークンはテストコード・出力に一切埋め込まない。CLI呼び出しのstdout/stderrは、
+    値そのものではなく「export/unsetされている変数名」だけを検査する。
+  - マスターのトークンはテストでもCLIサブプロセスでもキーチェーンから読む
+    （テスト関数の引数・環境変数では受け渡さない）。
   - 各ステップは直列実行（並列化しない）。
   - 対象スペース（`BSWITCH_E2E_SPACE`）のレート制限に備え、`errors[].code == 13`
     （TooManyRequestsError）を検出した場合はテスト側で待機してリトライする
@@ -46,7 +45,7 @@ from bswitch.api import BacklogApiError, BacklogClient
 from bswitch.config import Config
 from bswitch.state import load_state, save_state
 
-from .conftest import ALLOWED_PROJECT, e2e_enabled
+from .conftest import allowed_project, e2e_enabled
 
 #: errors[].code == 13: TooManyRequestsError。
 _CODE_TOO_MANY_REQUESTS = 13
@@ -100,9 +99,8 @@ def _run_cli(
 ) -> subprocess.CompletedProcess[str]:
     """`uv run bswitch <args>` をサブプロセスで実行する（stdout/stderr分離確認用）。
 
-    マスターAPIキーはテスト関数の引数として受け取らず、常に親プロセスの環境変数
-    （`BSWITCH_MASTER_API_KEY`。E2Eの前提条件として既に設定済み）をそのまま子プロセスへ
-    継承させる。`BSWITCH_CONFIG` のみテスト用configのパスで上書きする。
+    マスターのトークンは子プロセスもキーチェーンから読む。
+    `BSWITCH_CONFIG` のみテスト用configのパスで上書きする。
     レート制限（stderrに "Rate Limit" を含みexit code 1）を検出した場合は待機してリトライする。
     """
     env = dict(os.environ)
@@ -177,10 +175,10 @@ class TestE2EFlow:
         # スペース確認（conftest.e2e_config フィクスチャで既にpytest.failガード済みだが明示的にも確認）。
         assert e2e_config.default.space == e2e_space
 
-        # プロジェクト存在確認: MY_PROJECTが存在しなければ get_project_users が
+        # プロジェクト存在確認: 対象プロジェクトが存在しなければ get_project_users が
         # BacklogApiError（code 6 相当）を送出するため、例外なく完了すること自体が存在確認になる。
-        members_before = _members(master_client, ALLOWED_PROJECT)
-        print(f"[01 precondition] MY_PROJECT is reachable. current members(id)={sorted(members_before)}")
+        members_before = _members(master_client, allowed_project())
+        print(f"[01 precondition] target project is reachable. current members(id)={sorted(members_before)}")
 
         # 仮想ユーザー2人のID解決。
         writer_id = resolved_ids["writer"]
@@ -210,8 +208,8 @@ class TestE2EFlow:
         save_state(e2e_config.state_path, state)
 
         assert overall == "read"
-        members = _members(master_client, ALLOWED_PROJECT)
-        assert resolved_ids["reader"] in members, "readerがMY_PROJECTに参加していません"
+        members = _members(master_client, allowed_project())
+        assert resolved_ids["reader"] in members, "readerが対象プロジェクトに参加していません"
         assert resolved_ids["writer"] not in members, "writerが参加したままです（read選択時は不参加のはず）"
         print(f"[02 switch test-read] members after switch: {sorted(members)}")
 
@@ -231,13 +229,14 @@ class TestE2EFlow:
 
         # stdout/stderr分離の確認: eval対象(export行)はstdoutのみに出て、stderrに"export "行は現れない。
         exported = _exported_var_names(result.stdout)
-        assert exported == {"BACKLOG_API_KEY", "BACKLOG_SPACE", "BACKLOG_DOMAIN", "BACKLOG_PROJECT"}
+        assert exported == {"BSWITCH_MCP_URL"}
+        assert _unset_var_names(result.stdout) == {"BACKLOG_API_KEY"}
         assert "export " not in result.stderr
 
         # 排他動作の実機確認: readerが除名され、writerが参加している。
-        members = _members(master_client, ALLOWED_PROJECT)
+        members = _members(master_client, allowed_project())
         assert resolved_ids["reader"] not in members, "排他除名されたはずのreaderがまだ参加しています"
-        assert resolved_ids["writer"] in members, "writerがMY_PROJECTに参加していません"
+        assert resolved_ids["writer"] in members, "writerが対象プロジェクトに参加していません"
         print(f"[03 switch test-write / CLI] exported_vars={sorted(exported)} members={sorted(members)}")
 
     # -- 4. switch test-write 再実行（冪等性） -----------------------------
@@ -256,7 +255,7 @@ class TestE2EFlow:
         save_state(e2e_config.state_path, state)
 
         assert overall == "write"
-        members = _members(master_client, ALLOWED_PROJECT)
+        members = _members(master_client, allowed_project())
         assert resolved_ids["writer"] in members
         print("[04 switch test-write again] re-run did not raise; writer still a member (idempotent)")
 
@@ -296,10 +295,10 @@ class TestE2EFlow:
             return
 
         save_state(e2e_config.state_path, state)
-        members = _members(master_client, ALLOWED_PROJECT)
+        members = _members(master_client, allowed_project())
         assert resolved_ids["writer"] in members
 
-        admins = _admins(master_client, ALLOWED_PROJECT)
+        admins = _admins(master_client, allowed_project())
         if overall == "admin":
             assert resolved_ids["writer"] in admins, "overall=='admin'なのにadministrators一覧に写っていません"
             request.node.user_properties.append(("admin_result", "granted"))
@@ -322,8 +321,8 @@ class TestE2EFlow:
         print("[06 status]\n" + text)
 
         # 実際のプロジェクト参加状況（APIで直接確認）。
-        members = _members(master_client, ALLOWED_PROJECT)
-        admins = _admins(master_client, ALLOWED_PROJECT)
+        members = _members(master_client, allowed_project())
+        admins = _admins(master_client, allowed_project())
         if resolved_ids["writer"] in members:
             expected_actual = "admin" if resolved_ids["writer"] in admins else "write"
         elif resolved_ids["reader"] in members:
@@ -336,7 +335,7 @@ class TestE2EFlow:
         for row in data_rows:
             columns = row.split()
             # PROFILE PROJECT STATUS EXPIRES... の順（STATUSは3列目）。
-            assert columns[1] == ALLOWED_PROJECT
+            assert columns[1] == allowed_project()
             assert columns[2] == expected_actual, (
                 f"status表示が実際の参加状況と一致しません（行: {row!r}、実際の状態: {expected_actual!r}）"
             )
@@ -356,7 +355,7 @@ class TestE2EFlow:
         save_state(e2e_config.state_path, state)
         assert overall == "read"
 
-        members = _members(master_client, ALLOWED_PROJECT)
+        members = _members(master_client, allowed_project())
         assert resolved_ids["reader"] in members, "readerが --duration 30s で参加していません"
 
         grant = next((g for g in state.grants if g.profile == "test-read"), None)
@@ -373,7 +372,7 @@ class TestE2EFlow:
         save_state(e2e_config.state_path, state)
 
         assert removed == 1, f"enforce で解除された件数が想定と異なります（removed={removed}）"
-        members_after = _members(master_client, ALLOWED_PROJECT)
+        members_after = _members(master_client, allowed_project())
         assert resolved_ids["reader"] not in members_after, "期限切れのはずのreaderがまだ参加しています"
         print(f"[07 ttl] enforce removed {removed} expired grant(s); reader is no longer a member")
 
@@ -394,15 +393,21 @@ class TestE2EFlow:
 
         # stdout/stderr分離の確認: unset行はstdoutのみ、確認メッセージはstderrのみ。
         unset_names = _unset_var_names(result.stdout)
-        assert unset_names == {"BACKLOG_API_KEY", "BACKLOG_SPACE", "BACKLOG_DOMAIN", "BACKLOG_PROJECT"}
+        assert unset_names == {
+            "BACKLOG_API_KEY",
+            "BACKLOG_SPACE",
+            "BACKLOG_DOMAIN",
+            "BACKLOG_PROJECT",
+            "BSWITCH_MCP_URL",
+        }
         assert "除名しました" in result.stderr
         assert "unset " not in result.stderr
 
         # 後片付け確認: 両仮想ユーザーがmembers・administrators双方から除名されていること。
-        members = _members(master_client, ALLOWED_PROJECT)
-        admins = _admins(master_client, ALLOWED_PROJECT)
+        members = _members(master_client, allowed_project())
+        admins = _admins(master_client, allowed_project())
         assert resolved_ids["writer"] not in members
         assert resolved_ids["reader"] not in members
         assert resolved_ids["writer"] not in admins
         assert resolved_ids["reader"] not in admins
-        print("[08 release / CLI] both virtual users removed from MY_PROJECT (members & administrators)")
+        print("[08 release / CLI] both virtual users removed from target project (members & administrators)")

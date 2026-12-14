@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 #: 有効な権限レベル。
 PERMISSIONS: tuple[str, ...] = ("read", "write", "admin")
 
+#: config の `mcp_url` を省略したときの MCP サーバーの接続先。
+DEFAULT_MCP_URL = "http://localhost:3333/mcp"
+
+#: config の `oauth_callback_port` を省略したときの、マスターの認可を受け取るポート。
+DEFAULT_OAUTH_CALLBACK_PORT = 5034
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -24,9 +30,17 @@ class DefaultConfig:
     space: str
     writer_user: str | None = None
     reader_user: str | None = None
-    writer_api_key_ref: str | None = None
-    reader_api_key_ref: str | None = None
     default_duration: str | None = None
+    #: MCP サーバーの接続先。`BSWITCH_MCP_URL` の値と、認可画面の振り分けに使う。
+    mcp_url: str = DEFAULT_MCP_URL
+    #: 認可画面を開く Chrome のプロファイル名 (`--profile-directory` の値)。
+    writer_browser_profile: str | None = None
+    reader_browser_profile: str | None = None
+    #: マスターの OAuth に使う bswitch 用の開発アプリのクライアント ID / シークレットの 1Password の参照 (`op://`)。
+    oauth_client_id_ref: str | None = None
+    oauth_client_secret_ref: str | None = None
+    #: マスターの認可を受け取るコールバックサーバーのポート (`http://localhost:<port>/callback`)。
+    oauth_callback_port: int = DEFAULT_OAUTH_CALLBACK_PORT
 
 
 @dataclass
@@ -38,7 +52,6 @@ class Grant:
     user_id: int
     permission: str  # "read" | "write" | "admin"
     expires_at: str | None = None  # ISO8601 or None（無期限）
-    key_fingerprint: str | None = None  # sha256(key[:5]+key[-5:]) の hex。APIキーそのものは含まない
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -47,24 +60,23 @@ class Grant:
             "user_id": self.user_id,
             "permission": self.permission,
             "expires_at": self.expires_at,
-            "key_fingerprint": self.key_fingerprint,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> Grant:
+        # 知らない項目（v0.1.0 が書いた key_fingerprint など）は読み飛ばす。
         return cls(
             profile=str(data["profile"]),
             project=str(data["project"]),
             user_id=int(data["user_id"]),  # type: ignore[arg-type]
             permission=str(data["permission"]),
             expires_at=(str(data["expires_at"]) if data.get("expires_at") is not None else None),
-            key_fingerprint=(str(data["key_fingerprint"]) if data.get("key_fingerprint") is not None else None),
         )
 
 
 @dataclass
 class State:
-    """state.json全体を表すデータモデル。APIキーの値は含めない（key_fingerprintはハッシュのみ）。"""
+    """state.json全体を表すデータモデル。認証情報は含めない。"""
 
     grants: list[Grant] = field(default_factory=list)
     user_id_cache: dict[str, int] = field(default_factory=dict)
